@@ -10,12 +10,11 @@
 //SYSUT2   DD  DISP=SHR,DSN=SYS1.UMODSRC
 //SYSIN    DD  DATA,DLM='><'
 ./ ADD NAME=IEECVXIT
-         TITLE 'IEECVXIT - MVS 3.8J WTO FILTER AND CSA FORWARDER'
+         TITLE 'IEECVXIT - MVS 3.8J WTO FILTER, AUTO-CMD AND FORWARDER'
 IEECVXIT CSECT
          USING *,15
          B     ENTRY
          DC    AL1(8),CL8'IEECVXIT'
-         DC    C'WTOMONWTOMONWTMONWTOMON'
 ENTRY    DS    0H
          STM   14,12,12(13)            SAVE CALLER REGISTERS
          LR    12,15                   ESTABLISH BASE REGISTER
@@ -37,12 +36,12 @@ LENOK    DS    0H
          LA    6,4(,10)                R6 -> ACTUAL MESSAGE TEXT
 *
 *---------------------------------------------------------------------*
-* STEP 1: SCAN STATIC RULE TABLE (SUPPRESS OR ALTER DESC/ROUTCDE)     *
+* STEP 1: SCAN FILTER RULE TABLE (SUPPRESS OR ALTER DESC/ROUTCDE)     *
 *---------------------------------------------------------------------*
          LA    2,RULES                 R2 -> FIRST STATIC RULE
 RULELOOP DS    0H
          CLI   0(2),X'FF'              END OF TABLE?
-         BE    ENQUEUE                 YES, PROCEED TO CSA QUEUE
+         BE    CHKCMDS                 YES, CHECK AUTO-COMMAND TABLE
          SR    3,3
          IC    3,0(,2)                 PREFIX LENGTH
          CR    7,3                     IS WTO SHORTER THAN PREFIX?
@@ -64,12 +63,91 @@ MATCHED  DS    0H
 *
 CHKMOD   DS    0H
          TM    11(2),X'40'             MODIFY DESC/ROUTCDE FLAG?
-         BZ    ENQUEUE                 NO, LEAVE CODES UNCHANGED
+         BZ    CHKCMDS                 NO, LEAVE CODES UNCHANGED
          MVC   0(4,9),12(2)            OVERWRITE DESC(2B) & ROUTCDE(2B)
          OI    0(8),X'80'              TELL COMMTASK: CODES CHANGED
 *
 *---------------------------------------------------------------------*
-* STEP 2: COPY WTO INTO CSA RING BUFFER IF STARTED TASK IS ACTIVE     *
+* STEP 2: SCAN AUTO-COMMAND / WTOR REPLY TABLE                        *
+*         (STILL FORWARDS MATCHED MESSAGES TO WTOMON IN STEP 3)       *
+*---------------------------------------------------------------------*
+CHKCMDS  DS    0H
+         LA    2,CMDTAB                R2 -> FIRST COMMAND/REPLY ENTRY
+CMDLOOP  DS    0H
+         CLI   0(2),X'FF'              END OF TABLE?
+         BE    ENQUEUE                 YES, FORWARD WTO TO WTOMON
+         SR    3,3
+         IC    3,0(,2)                 PREFIX LENGTH
+         CR    7,3                     IS WTO SHORTER THAN PREFIX?
+         BL    NEXTCMD                 YES, CANNOT MATCH
+         BCTR  3,0                     DECREMENT FOR EX CLC
+         EX    3,CHKCPFX               COMPARE MESSAGE PREFIX
+         BE    DOAUTO                  MATCHED AUTO-COMMAND/REPLY
+NEXTCMD  DS    0H
+         LA    2,48(,2)                ADVANCE TO NEXT 48-BYTE ENTRY
+         B     CMDLOOP
+*
+CHKCPFX  CLC   0(0,6),1(2)             EXECUTED PREFIX COMPARE
+*
+* BUILD MGCR BUFFER IN CALLER SAVE AREA (20(13), UP TO 48 BYTES)
+DOAUTO   DS    0H
+         LA    4,20(,13)               R4 -> DYNAMIC MGCR BUFFER
+         XC    0(48,4),0(4)            CLEAR BUFFER
+         TM    11(2),X'80'             IS THIS A WTOR REPLY (R XX,...)?
+         BO    BLDREPLY                YES, INSERT 2-DIGIT REPLY ID
+*
+* STANDARD OPERATOR COMMAND (E.G. 'S TSO')
+         SR    3,3
+         IC    3,12(,2)                COMMAND TEXT LENGTH (MAX 34)
+         LTR   3,3
+         BZ    ENQUEUE
+         LA    5,4(,3)                 MGCR LENGTH = CMD LEN + 4
+         STH   5,0(,4)                 STORE MGCR LL
+         BCTR  3,0                     DECREMENT FOR EX MVC
+         EX    3,COPYOCMD              COPY COMMAND TEXT TO BUFFER+4
+         B     EXECMGCR
+*
+COPYOCMD MVC   4(0,4),13(2)            COPY OPERATOR COMMAND
+*
+* WTOR REPLY: FIND 2-DIGIT REPLY ID FOR CURRENT ASCB IN UCM ORE CHAIN
+BLDREPLY DS    0H
+         L     1,16                    R1 -> CVT
+         L     1,100(,1)               R1 -> UCM BASE (CVTCUCB +X'64')
+         LTR   1,1
+         BZ    ENQUEUE
+         L     1,24(,1)                R1 -> FIRST ORE (UCMORE +X'18')
+         L     5,548                   R5 -> PSAAOLD (ISSUER ASCB)
+ORELOOP  DS    0H
+         LTR   1,1                     END OF ORE CHAIN?
+         BZ    ENQUEUE                 NOT FOUND, SKIP REPLY
+         C     5,12(,1)                DOES OREASCB (+X'0C') MATCH?
+         BE    GOTORE                  YES, FOUND OUR WTOR ORE
+         L     1,0(,1)                 R1 -> NEXT ORE (ORELKP +X'00')
+         B     ORELOOP
+*
+GOTORE   DS    0H
+         MVC   4(2,4),=C'R '           PREFIX 'R '
+         MVC   6(2,4),4(1)             COPY 2-DIGIT ORERPID (ORE+X'04')
+         MVI   8(4),C','               COMMA SEPARATOR
+         SR    3,3
+         IC    3,12(,2)                REPLY PAYLOAD LENGTH (E.G. 1)
+         LTR   3,3
+         BZ    ENQUEUE
+         LA    5,9(,3)                 MGCR LL = 4 + 5('R XX,') + L
+         STH   5,0(,4)                 STORE MGCR LL
+         BCTR  3,0                     DECREMENT FOR EX MVC
+         EX    3,COPYRPLY              COPY REPLY TEXT AFTER 'R XX,'
+         B     EXECMGCR
+*
+COPYRPLY MVC   9(0,4),13(2)            COPY WTOR REPLY PAYLOAD
+*
+EXECMGCR DS    0H
+         SR    0,0                     R0 = 0 (CONSOLE ID 0 / MASTER)
+         LR    1,4                     R1 -> DYNAMIC MGCR BUFFER
+         SVC   34                      ISSUE COMMAND / REPLY
+*
+*---------------------------------------------------------------------*
+* STEP 3: COPY WTO INTO CSA RING BUFFER IF STARTED TASK IS ACTIVE     *
 *---------------------------------------------------------------------*
 ENQUEUE  DS    0H
          L     2,16                    R2 -> CVT (PSA+X'10')
@@ -140,7 +218,7 @@ POSTL    POST  0,ASCB=0,ERRET=EXIT,MF=L
 POSTLLEN EQU   *-POSTL
 *
 *---------------------------------------------------------------------*
-* STATIC RULE TABLE (16 BYTES PER ENTRY)                              *
+* FILTER RULE TABLE (16 BYTES PER ENTRY)                              *
 *   +0  (1B): PREFIX LENGTH (X'FF' = END OF TABLE)                    *
 *   +1 (10B): MESSAGE ID PREFIX (PADDED WITH BLANKS)                  *
 *   +11 (1B): ACTION (X'80'=SUPPRESS, X'40'=REPLACE DESC/ROUTCDE)     *
@@ -150,6 +228,21 @@ POSTLLEN EQU   *-POSTL
 RULES    DS    0H
          DC    AL1(7),CL10'IEF403I',X'80',XL4'00000000'
          DC    AL1(7),CL10'IEF404I',X'40',X'0400',X'4000'
+         DC    X'FF'
+*
+*---------------------------------------------------------------------*
+* AUTO-COMMAND / WTOR REPLY TABLE (48 BYTES PER ENTRY)                *
+*   +0  (1B): PREFIX LENGTH (X'FF' = END OF TABLE)                    *
+*   +1 (10B): MESSAGE ID PREFIX (PADDED WITH BLANKS)                  *
+*   +11 (1B): TYPE (X'00'=OPERATOR CMD, X'80'=WTOR REPLY 'R XX,...')  *
+*   +12 (1B): COMMAND OR REPLY PAYLOAD LENGTH (MAX 34)                *
+*   +13(35B): COMMAND OR REPLY TEXT (PADDED WITH BLANKS)              *
+*---------------------------------------------------------------------*
+CMDTAB   DS    0H
+* IST020I (VTAM INITIALIZATION COMPLETE) -> ISSUE 'S TSO'
+         DC    AL1(7),CL10'IST020I',X'00',AL1(5),CL35'S TSO'
+* IKT010D (TCAS CLSDST PASS / SHUTDOWN WTOR) -> REPLY 'R XX,U'
+         DC    AL1(7),CL10'IKT010D',X'80',AL1(1),CL35'U'
          DC    X'FF'
          LTORG
          END   IEECVXIT
@@ -189,10 +282,6 @@ RULES    DS    0H
 ++VER(Z038) FMID(EBB1102).
 ++MOD(IEECVXIT) TXLIB(UMODOBJ).
 //SMPCNTL  DD  *
- RESTORE SELECT(ZUM0003).
- RESETRC.
- REJECT SELECT(ZUM0003).
- RESETRC.
  REJECT SELECT(ZDW0001).
  RESETRC.
  RECEIVE SELECT(ZDW0001).
