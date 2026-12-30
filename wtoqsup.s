@@ -8,7 +8,9 @@ WTOQSUP  TITLE 'WTOMON ASSEMBLER HELPERS - CSA QUEUE, WAIT, QEDIT'
 *   3. int  WTOQWAIT(char *cmd_buf, int max_len, int timeout_cs);   *
 *      RETURNS: 1 = WTO WORK, 2 = MODIFY (F), 3 = STOP (P),         *
 *               4 = TIMEOUT                                         *
-*   4. void WTOQTERM(struct wto_queue *q);                          *
+*   4. void WTOQACK(struct wto_queue *q, unsigned int idx,          *
+*                   unsigned int next_idx);                         *
+*   5. void WTOQTERM(struct wto_queue *q);                          *
 *                                                                   *
 * CSA HEADER LAYOUT (8988 BYTES IN SP=241, ANCHORED AT CVTUSER):    *
 *   +00 (4B): EYECATCHER 'WTOQ'                                     *
@@ -16,7 +18,7 @@ WTOQSUP  TITLE 'WTOMON ASSEMBLER HELPERS - CSA QUEUE, WAIT, QEDIT'
 *   +08 (4B): STC_ECB  (CROSS-MEMORY POST ECB IN CSA)               *
 *   +12 (4B): WRITE_IDX (PRODUCER INDEX, 0..63)                     *
 *   +16 (4B): READ_IDX  (CONSUMER INDEX, 0..63)                     *
-*   +20 (4B): DROP_CNT                                              *
+*   +20 (4B): DROPPED   (DROPPED WTO COUNTER)                       *
 *   +24 (2B): STC_ASID                                              *
 *   +26 (2B): RESERVED                                              *
 *   +28 (8960B): 64 * 140-BYTE RING BUFFER SLOTS                    *
@@ -273,6 +275,47 @@ WAITEXIT DS    0H
          L     13,4(,13)
          L     14,12(,13)
          LM    0,12,20(13)
+         BR    14
+*
+*-------------------------------------------------------------------*
+* VOID WTOQACK(STRUCT WTO_QUEUE *Q, UNSIGNED INT IDX,               *
+*              UNSIGNED INT NEXT_IDX)                               *
+* CLEARS SLOTS[IDX].SEQ AND UPDATES READ_IDX IN KEY 0 CSA           *
+*-------------------------------------------------------------------*
+         ENTRY WTOQACK
+         ENTRY QTOQACK
+WTOQACK  DS    0H
+QTOQACK  DS    0H
+         STM   14,12,12(13)
+         BALR  12,0
+         USING *,12
+         LA    11,SAVEAREA
+         ST    13,4(,11)
+         ST    11,8(,13)
+         LR    13,11
+*
+         LTR   1,1                     VALID PARM LIST?
+         BZ    ACKEXIT
+         L     5,0(,1)                 R5 -> STRUCT WTO_QUEUE
+         LTR   5,5
+         BZ    ACKEXIT
+         L     6,4(,1)                 R6 = IDX (0..63)
+         N     6,=F'63'                GUARD BOUNDS MODULO 64
+         L     7,8(,1)                 R7 = NEXT_IDX (0..63)
+         N     7,=F'63'                GUARD BOUNDS MODULO 64
+*
+* COMPUTE SLOT ADDRESS: CSA + 28 + (IDX * 140)
+         MH    6,=H'140'               140 BYTES PER SLOT
+         LA    6,28(6,5)               R6 -> Q->SLOTS[IDX]
+*
+         MODESET KEY=ZERO,MODE=SUP
+         XC    0(4,6),0(6)             Q->SLOTS[IDX].SEQ = 0
+         ST    7,16(,5)                Q->READ_IDX = NEXT_IDX
+         MODESET KEY=NZERO,MODE=PROB
+*
+ACKEXIT  DS    0H
+         L     13,4(,13)
+         LM    14,12,12(13)
          BR    14
 *
 *-------------------------------------------------------------------*

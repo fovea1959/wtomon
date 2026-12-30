@@ -2,14 +2,12 @@
 #include "wtoq.h"
 #include "wtohndl.h"
 
-/* Default wait timeout in hundredths of a second (500 = 5.00s, 0 = forever) */
-#define WAIT_TIMEOUT_CS 500
-
 int main(void) {
     struct wto_queue *q;
     char cmd_buf[WTOQ_MAX_CMD];
     char start_msg[80];
     unsigned int idx;
+    unsigned int next_idx;
     int rc;
 
     q = WTOQINIT();
@@ -26,9 +24,9 @@ int main(void) {
             idx = q->read_idx;
             if (q->slots[idx].seq != 0) {
                 handle_wto(&q->slots[idx], q->stc_asid);
-                q->slots[idx].seq = 0;
             }
-            q->read_idx = (idx + 1) & (WTOQ_SLOTS - 1);
+            next_idx = (idx + 1) & (WTOQ_SLOTS - 1);
+            WTOQACK(q, idx, next_idx);
         }
 
         /* 2. Sleep until WTO arrives, F/P command issued, or timeout expires */

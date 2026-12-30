@@ -39,6 +39,7 @@ struct wto_queue {
 struct wto_queue *WTOQINIT(void);
 void WTOQMSG(const char *msg);
 int  WTOQWAIT(char *cmd_buf, int max_len, int timeout_cs);
+void WTOQACK(struct wto_queue *q, unsigned int idx, unsigned int next_idx);
 void WTOQTERM(struct wto_queue *q);
 
 #endif /* WTOQ_H */
