@@ -4,13 +4,6 @@
 /* Default wait timeout in hundredths of a second (500 = 5.00s, 0 = forever) */
 #define WAIT_TIMEOUT_CS 500
 
-/* Stub routine called when operator issues: F WTOMON,<cmd> */
-void handle_operator_command(const char *cmd) {
-    char reply[120];
-    sprintf(reply, "WTOMON02I RECEIVED CMD: %s", cmd);
-    WTOQMSG(reply);
-}
-
 int main(void) {
     struct wto_queue *q;
     char cmd_buf[WTOQ_MAX_CMD];
@@ -44,7 +37,7 @@ int main(void) {
             break;
         } else if (rc == 2) {
             /* Operator issued F WTOMON,<cmd> */
-            handle_operator_command(cmd_buf);
+            handle_operator_command(cmd_buf, q);
         } else if (rc == 3) {
             /* Timeout expired with no WTOs or commands - perform periodic work */
         }
