@@ -2,7 +2,7 @@ WTOQSUP  TITLE 'WTOMON ASSEMBLER HELPERS - CSA QUEUE, WAIT, QEDIT'
 *===================================================================*
 * MODULE:  WTOQSUP (CALLED BY CC370 C CODE IN WTOMON STARTED TASK)  *
 *                                                                   *
-* EXACT C INTERFACES MATCHING WTOMON.C:                             *
+* EXACT C INTERFACES MATCHING WTOQ.H / WTOMON.C:                    *
 *   1. struct wto_queue *WTOQINIT(void);                            *
 *   2. void WTOQMSG(const char *msg);  (ISSUES WTO TO CONSOLE)      *
 *   3. int  WTOQWAIT(char *cmd_buf, int max_len, int timeout_cs);   *
@@ -10,16 +10,16 @@ WTOQSUP  TITLE 'WTOMON ASSEMBLER HELPERS - CSA QUEUE, WAIT, QEDIT'
 *               4 = TIMEOUT                                         *
 *   4. void WTOQTERM(struct wto_queue *q);                          *
 *                                                                   *
-* CSA HEADER LAYOUT (8732 BYTES IN SP=241, ANCHORED AT CVTUSER):    *
+* CSA HEADER LAYOUT (8988 BYTES IN SP=241, ANCHORED AT CVTUSER):    *
 *   +00 (4B): EYECATCHER 'WTOQ'                                     *
 *   +04 (4B): STC_ASCB (0 = INACTIVE)                               *
 *   +08 (4B): STC_ECB  (CROSS-MEMORY POST ECB IN CSA)               *
-*   +12 (4B): WRITE_IDX (HEAD_IDX, 0..63)                           *
-*   +16 (4B): READ_IDX  (TAIL_IDX, 0..63)                           *
+*   +12 (4B): WRITE_IDX (PRODUCER INDEX, 0..63)                     *
+*   +16 (4B): READ_IDX  (CONSUMER INDEX, 0..63)                     *
 *   +20 (4B): DROP_CNT                                              *
 *   +24 (2B): STC_ASID                                              *
 *   +26 (2B): RESERVED                                              *
-*   +28 (8704B): 64 * 136-BYTE RING BUFFER SLOTS                    *
+*   +28 (8960B): 64 * 140-BYTE RING BUFFER SLOTS                    *
 *===================================================================*
 WTOQSUP  CSECT
 *
@@ -46,10 +46,10 @@ WTOQINIT DS    0H
          BE    REUSECSA                YES, REUSE EXISTING BLOCK
 *
 ALLOCNEW DS    0H
-         GETMAIN RU,LV=8732,SP=241     28B HEADER + 64 * 136B SLOTS
+         GETMAIN RU,LV=8988,SP=241     28B HEADER + 64 * 140B SLOTS
          LR    5,1                     R5 -> NEW CSA BLOCK
          LR    2,5
-         L     3,=F'8732'
+         L     3,=F'8988'
          SR    4,4
          SR    15,15
          MVCL  2,14                    ZERO ENTIRE CSA BLOCK
