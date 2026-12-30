@@ -32,13 +32,13 @@ int main(void) {
 
         /* 2. Sleep until WTO arrives, F/P command issued, or timeout expires */
         rc = WTOQWAIT(cmd_buf, sizeof(cmd_buf), WAIT_TIMEOUT_CS);
-        if (rc == 1) {
+        if (rc == WTOQ_WAIT_STOP) {
             /* Operator issued P WTOMON */
             break;
-        } else if (rc == 2) {
+        } else if (rc == WTOQ_WAIT_MODIFY) {
             /* Operator issued F WTOMON,<cmd> */
             handle_operator_command(cmd_buf, q);
-        } else if (rc == 3) {
+        } else if (rc == WTOQ_WAIT_TIMEOUT) {
             /* Timeout expired with no WTOs or commands - perform periodic work */
         }
     }

@@ -1,6 +1,6 @@
 #include <stdio.h>
+#include <string.h>
 #include "wtoq.h"
-
 
 static unsigned int wto_processed = 0;
 static unsigned int wto_self_suppressed = 0;
@@ -9,11 +9,11 @@ static unsigned int wto_self_suppressed = 0;
 void handle_wto(const struct wto_slot *msg, unsigned short my_asid) {
     /* Suppress messages emitted by our own Started Task to avoid loops */
     if (msg->asid == my_asid) {
-	wto_self_suppressed++;
+        wto_self_suppressed++;
         return;
     }
-    wto_processed++;
 
+    wto_processed++;
     /* Replace with your custom WTO processing logic */
 }
 

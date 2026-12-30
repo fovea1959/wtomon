@@ -6,6 +6,14 @@
 #define WTOQ_MAX_TEXT   126
 #define WTOQ_MAX_CMD    126
 
+/* Named return codes for WTOQWAIT() */
+enum wtoq_wait_rc {
+    WTOQ_WAIT_WTO     = 0,  /* Queued WTO arrived in CSA ring buffer */
+    WTOQ_WAIT_STOP    = 1,  /* Operator issued P (STOP) command      */
+    WTOQ_WAIT_MODIFY  = 2,  /* Operator issued F (MODIFY) command    */
+    WTOQ_WAIT_TIMEOUT = 3   /* Timeout interval expired              */
+};
+
 struct wto_slot {
     unsigned short seq;                 /* Non-zero when slot is ready */
     unsigned short text_len;            /* Length of message text      */
@@ -27,9 +35,9 @@ struct wto_queue {
     struct wto_slot slots[WTOQ_SLOTS];
 };
 
-/* User-implemented handlers */
+/* User-implemented handlers in wtohndl.c */
 void handle_wto(const struct wto_slot *msg, unsigned short my_asid);
-void handle_operator_command(const char *cmd);
+void handle_operator_command(const char *cmd, const struct wto_queue *q);
 
 /* Assembler helpers in wtoqsup.s */
 extern struct wto_queue *WTOQINIT(void);
