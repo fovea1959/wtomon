@@ -2,7 +2,7 @@
 //             'WTOMON IEECVXIT',
 //             CLASS=A,
 //             MSGCLASS=X,
-//             MSGLEVEL=(1,1),
+//             MSGLEVEL=0, // (1,1),
 //             REGION=4096K
 //*********************************************************************
 //ADD1    EXEC PGM=IEBUPDTE,PARM=NEW
@@ -257,7 +257,7 @@ CMDTAB   DS    0H
 //             'INSTALL ZDW0001',
 //             CLASS=A,
 //             MSGCLASS=A,
-//             MSGLEVEL=(1,1),
+//             MSGLEVEL=0,  // (1,1),
 //             REGION=4096K
 //*********************************************************************
 //*

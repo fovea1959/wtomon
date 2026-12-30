@@ -1,4 +1,7 @@
 #include <stdio.h>
+
+#include <mvs/wto.h>
+
 #include "wtoq.h"
 
 /* Called for every intercepted WTO */
