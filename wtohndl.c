@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "wtoq.h"
+#include "wtohndl.h"
 
 static unsigned int wto_processed = 0;
 static unsigned int wto_self_suppressed = 0;

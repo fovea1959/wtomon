@@ -2,12 +2,17 @@
 
 P=wtomon
 
-cc370 wto*.c wto*.s \
+cc370 -c wtomon.c -Wa,-a=wtomon.lst
+cc370 -c wtohndl.c -Wa,-a=wtohndl.lst
+as370 wtoqsup.s -o wtoqsup.o -a=wtoqsup.lst
+
+cc370 wtomon.o wtohndl.o wtoqsup.o \
 	-o ${P} -flinker-output=xmit \
 	-Wl,--blocksize,6144 \
 	-Wl,-o,${P}.loadlib.nosave \
 	-Wl,--name,${P} \
-	-Wl,--ac,1
+	-Wl,--ac,1 \
+	-Wa,-a=listing.lst.nosave \
 
 
 rc=$?

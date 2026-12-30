@@ -1,3 +1,5 @@
 *.nosave
 *.nosave.xmit
 */a.out
+*.o
+*.lst

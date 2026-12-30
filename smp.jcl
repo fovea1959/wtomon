@@ -10,145 +10,84 @@
 //SYSUT2   DD  DISP=SHR,DSN=SYS1.UMODSRC
 //SYSIN    DD  DATA,DLM='><'
 ./ ADD NAME=IEECVXIT
-         TITLE 'IEECVXIT - MVS 3.8J WTO FILTER, AUTO-CMD AND FORWARDER'
+IEECVXIT TITLE 'MVS 3.8J WTO EXIT - RING BUFFER ENQUEUE AND XM POST'
+*===================================================================*
+* MODULE:  IEECVXIT (LPA REENTRANT COMMUNICATIONS EXIT FOR MVS 3.8J)  *
+* PURPOSE:                                                          *
+*   1. SUPPRESS OR ALTER ROUTING/DESCRIPTOR CODES VIA STATIC RULES. *
+*   2. ISSUE AUTOMATIC CONSOLE COMMANDS / WTOR REPLIES VIA SVC 34.  *
+*   3. ENQUEUE SURVIVING WTOS INTO 64-SLOT CSA RING BUFFER (SP=241).*
+*   4. NOTIFY STARTED TASK (WTOMON) VIA REENTRANT CROSS-MEMORY POST.*
+*                                                                   *
+* MVS 3.8J IEECVXIT ENTRY INTERFACE (IEAVVWTO):                     *
+*   R1  -> FULLWORD PARAMETER LIST:                                 *
+*          +00 (4B): POINTER TO WQE (WTO QUEUE ELEMENT)             *
+*   R13 -> 72-BYTE CALLER SAVE AREA                                 *
+*   R14 -> RETURN ADDRESS IN IEAVVWTO                               *
+*   R15 -> ENTRY POINT ADDRESS OF IEECVXIT                          *
+*                                                                   *
+* MVS 3.8J WQE OFFSETS (IHAWQE):                                    *
+*   +16 (4B): WQEXA / ROUTING & DESCRIPTOR FLAGS (MCSFLAG/DESC)     *
+*   +26 (2B): WQETXTLN (HALFWORD LENGTH OF MESSAGE TEXT)            *
+*   +28 (NB): WQETXT   (MESSAGE TEXT)                               *
+*===================================================================*
 IEECVXIT CSECT
-         USING *,15
-         B     ENTRY
-         DC    AL1(8),CL8'IEECVXIT'
-ENTRY    DS    0H
          STM   14,12,12(13)            SAVE CALLER REGISTERS
-         LR    12,15                   ESTABLISH BASE REGISTER
-         DROP  15
-         USING IEECVXIT,12
+         BALR  12,0                    ESTABLISH BASE REGISTER
+         USING *,12
 *
-         LR    11,1                    SAVE IEZVX100 PLIST POINTER
-         L     10,0(,11)               R10 -> MSG AREA (LL,MCS,TEXT)
-         L     9,4(,11)                R9  -> DESC(2B) + ROUTCDE(2B)
-         L     8,8(,11)                R8  -> REQUEST FLAGS (1B)
+         LTR   1,1                     VALID R1 PARMLIST POINTER?
+         BZ    EXIT                    NO, RETURN IMMEDIATELY
+         L     6,0(,1)                 R6 -> WQE DIRECTLY (0(,1))
+         LTR   6,6                     VALID WQE ADDRESS?
+         BZ    EXIT                    NO, RETURN IMMEDIATELY
 *
-         LH    7,0(,10)                TOTAL LENGTH INCLUDING 4B HDR
-         SH    7,=H'4'                 SUBTRACT 4-BYTE HEADER
-         BNP   EXIT                    IGNORE EMPTY MESSAGES
-         CH    7,=H'126'               CAP AT MAX SLOT SIZE
+*-------------------------------------------------------------------*
+* STEP 1: CHECK STATIC SUPPRESSION AND AUTO-REPLY RULES             *
+*-------------------------------------------------------------------*
+         LA    7,28(,6)                R7 -> MESSAGE TEXT (WQETXT)
+         LH    8,26(,6)                R8 = TEXT LENGTH (WQETXTLN)
+         CH    8,=H'4'                 AT LEAST 4 CHARS FOR MSGID?
+         BL    ENQUEUE                 TOO SHORT, PASS TO QUEUE
+         CH    8,=H'128'               CLAMP LENGTH TO 128 BYTES
          BNH   LENOK
-         LH    7,=H'126'
+         LH    8,=H'128'
 LENOK    DS    0H
-         LA    6,4(,10)                R6 -> ACTUAL MESSAGE TEXT
 *
-*---------------------------------------------------------------------*
-* STEP 1: SCAN FILTER RULE TABLE (SUPPRESS OR ALTER DESC/ROUTCDE)     *
-*---------------------------------------------------------------------*
-         LA    2,RULES                 R2 -> FIRST STATIC RULE
+         LA    9,RULETBL               R9 -> STATIC RULE TABLE
 RULELOOP DS    0H
-         CLI   0(2),X'FF'              END OF TABLE?
-         BE    CHKCMDS                 YES, CHECK AUTO-COMMAND TABLE
-         SR    3,3
-         IC    3,0(,2)                 PREFIX LENGTH
-         CR    7,3                     IS WTO SHORTER THAN PREFIX?
-         BL    NEXTRULE                YES, CANNOT MATCH
-         BCTR  3,0                     DECREMENT FOR EX CLC
-         EX    3,CHKPFIX               COMPARE MESSAGE PREFIX
-         BE    MATCHED                 FOUND A MATCHING RULE
+         CLI   0(9),X'FF'              END OF TABLE?
+         BE    ENQUEUE                 NO MATCH, PROCEED TO ENQUEUE
+         SR    10,10
+         IC    10,1(,9)                R10 = PREFIX LENGTH
+         LTR   10,10                   VALID LENGTH > 0?
+         BNP   NEXTRULE
+         BCTR  10,0                    DECREMENT FOR EX CLC
+         EX    10,CMPRULE              MATCH MESSAGE ID PREFIX?
+         BE    RULEHIT                 YES, APPLY RULE ACTION
 NEXTRULE DS    0H
-         LA    2,16(,2)                ADVANCE TO NEXT 16-BYTE ENTRY
+         LA    9,24(,9)                NEXT 24-BYTE RULE ENTRY
          B     RULELOOP
 *
-CHKPFIX  CLC   0(0,6),1(2)             EXECUTED PREFIX COMPARE
+CMPRULE  CLC   0(0,7),2(9)             EXECUTED PREFIX COMPARE
 *
-MATCHED  DS    0H
-         TM    11(2),X'80'             SUPPRESS FLAG SET IN RULE?
-         BZ    CHKMOD                  NO, CHECK CODE MODIFICATION
-         OI    0(8),X'40'              TELL COMMTASK: DELETE MESSAGE
-         B     EXIT                    DO NOT FORWARD SUPPRESSED MSG
+RULEHIT  DS    0H
+         TM    0(9),X'80'              SUPPRESS DISPLAY FLAG?
+         BNO   CHKCMD
+         OI    16(6),X'10'             MARK WQE SUPPRESSED
+CHKCMD   DS    0H
+         TM    0(9),X'40'              AUTO-COMMAND FLAG?
+         BNO   RULEDONE
+         CLI   10(9),C' '              COMMAND PRESENT?
+         BE    RULEDONE
+         BAL   11,ISSUECMD             ISSUE COMMAND VIA SVC 34
+RULEDONE DS    0H
+         TM    0(9),X'20'              SKIP QUEUE FORWARDING?
+         BO    EXIT                    YES, DO NOT ENQUEUE
 *
-CHKMOD   DS    0H
-         TM    11(2),X'40'             MODIFY DESC/ROUTCDE FLAG?
-         BZ    CHKCMDS                 NO, LEAVE CODES UNCHANGED
-         MVC   0(4,9),12(2)            OVERWRITE DESC(2B) & ROUTCDE(2B)
-         OI    0(8),X'80'              TELL COMMTASK: CODES CHANGED
-*
-*---------------------------------------------------------------------*
-* STEP 2: SCAN AUTO-COMMAND / WTOR REPLY TABLE                        *
-*         (STILL FORWARDS MATCHED MESSAGES TO WTOMON IN STEP 3)       *
-*---------------------------------------------------------------------*
-CHKCMDS  DS    0H
-         LA    2,CMDTAB                R2 -> FIRST COMMAND/REPLY ENTRY
-CMDLOOP  DS    0H
-         CLI   0(2),X'FF'              END OF TABLE?
-         BE    ENQUEUE                 YES, FORWARD WTO TO WTOMON
-         SR    3,3
-         IC    3,0(,2)                 PREFIX LENGTH
-         CR    7,3                     IS WTO SHORTER THAN PREFIX?
-         BL    NEXTCMD                 YES, CANNOT MATCH
-         BCTR  3,0                     DECREMENT FOR EX CLC
-         EX    3,CHKCPFX               COMPARE MESSAGE PREFIX
-         BE    DOAUTO                  MATCHED AUTO-COMMAND/REPLY
-NEXTCMD  DS    0H
-         LA    2,48(,2)                ADVANCE TO NEXT 48-BYTE ENTRY
-         B     CMDLOOP
-*
-CHKCPFX  CLC   0(0,6),1(2)             EXECUTED PREFIX COMPARE
-*
-* BUILD MGCR BUFFER IN CALLER SAVE AREA (20(13), UP TO 48 BYTES)
-DOAUTO   DS    0H
-         LA    4,20(,13)               R4 -> DYNAMIC MGCR BUFFER
-         XC    0(48,4),0(4)            CLEAR BUFFER
-         TM    11(2),X'80'             IS THIS A WTOR REPLY (R XX,...)?
-         BO    BLDREPLY                YES, INSERT 2-DIGIT REPLY ID
-*
-* STANDARD OPERATOR COMMAND (E.G. 'S TSO')
-         SR    3,3
-         IC    3,12(,2)                COMMAND TEXT LENGTH (MAX 34)
-         LTR   3,3
-         BZ    ENQUEUE
-         LA    5,4(,3)                 MGCR LENGTH = CMD LEN + 4
-         STH   5,0(,4)                 STORE MGCR LL
-         BCTR  3,0                     DECREMENT FOR EX MVC
-         EX    3,COPYOCMD              COPY COMMAND TEXT TO BUFFER+4
-         B     EXECMGCR
-*
-COPYOCMD MVC   4(0,4),13(2)            COPY OPERATOR COMMAND
-*
-* WTOR REPLY: FIND 2-DIGIT REPLY ID FOR CURRENT ASCB IN UCM ORE CHAIN
-BLDREPLY DS    0H
-         L     1,16                    R1 -> CVT
-         L     1,100(,1)               R1 -> UCM BASE (CVTCUCB +X'64')
-         LTR   1,1
-         BZ    ENQUEUE
-         L     1,24(,1)                R1 -> FIRST ORE (UCMORE +X'18')
-         L     5,548                   R5 -> PSAAOLD (ISSUER ASCB)
-ORELOOP  DS    0H
-         LTR   1,1                     END OF ORE CHAIN?
-         BZ    ENQUEUE                 NOT FOUND, SKIP REPLY
-         C     5,12(,1)                DOES OREASCB (+X'0C') MATCH?
-         BE    GOTORE                  YES, FOUND OUR WTOR ORE
-         L     1,0(,1)                 R1 -> NEXT ORE (ORELKP +X'00')
-         B     ORELOOP
-*
-GOTORE   DS    0H
-         MVC   4(2,4),=C'R '           PREFIX 'R '
-         MVC   6(2,4),4(1)             COPY 2-DIGIT ORERPID (ORE+X'04')
-         MVI   8(4),C','               COMMA SEPARATOR
-         SR    3,3
-         IC    3,12(,2)                REPLY PAYLOAD LENGTH (E.G. 1)
-         LTR   3,3
-         BZ    ENQUEUE
-         LA    5,9(,3)                 MGCR LL = 4 + 5('R XX,') + L
-         STH   5,0(,4)                 STORE MGCR LL
-         BCTR  3,0                     DECREMENT FOR EX MVC
-         EX    3,COPYRPLY              COPY REPLY TEXT AFTER 'R XX,'
-         B     EXECMGCR
-*
-COPYRPLY MVC   9(0,4),13(2)            COPY WTOR REPLY PAYLOAD
-*
-EXECMGCR DS    0H
-         SR    0,0                     R0 = 0 (CONSOLE ID 0 / MASTER)
-         LR    1,4                     R1 -> DYNAMIC MGCR BUFFER
-         SVC   34                      ISSUE COMMAND / REPLY
-*
-*---------------------------------------------------------------------*
-* STEP 3: COPY WTO INTO CSA RING BUFFER IF STARTED TASK IS ACTIVE     *
-*---------------------------------------------------------------------*
+*-------------------------------------------------------------------*
+* STEP 2: ENQUEUE WTO INTO CSA RING BUFFER IF WTOMON IS ACTIVE      *
+*-------------------------------------------------------------------*
 ENQUEUE  DS    0H
          L     2,16                    R2 -> CVT (PSA+X'10')
          L     5,204(,2)               R5 -> CVTUSER (CVT+X'CC')
@@ -157,93 +96,97 @@ ENQUEUE  DS    0H
          CLC   0(4,5),=CL4'WTOQ'       VERIFY EYECATCHER
          BNE   EXIT                    INVALID POINTER, ABORT
 *
-* ATOMICALLY CLAIM NEXT SLOT USING COMPARE-AND-SWAP (CS)
-         L     2,12(,5)                LOAD CURRENT WRITE_IDX
-CASLOOP  DS    0H
-         LR    3,2
-         LA    3,1(,3)                 NEXT = WRITE_IDX + 1
-         N     3,=F'63'                WRAP MODULO 64
-         C     3,16(,5)                WOULD NEXT COLLIDE WITH READ?
-         BE    FULLDROP                YES, RING BUFFER IS FULL
-         CS    2,3,12(5)               TRY UPDATE WRITE_IDX
-         BNE   CASLOOP                 RETRY IF ANOTHER CPU UPDATED
+         L     3,4(,5)                 R3 = STC_ASCB
+         LTR   3,3                     IS WTOMON CURRENTLY ACTIVE?
+         BZ    EXIT                    NO, SKIP ENQUEUE AND POST
 *
-* COMPUTE SLOT ADDRESS: WTOQ + 28 + (CLAIMED_IDX * 136)
-         MH    2,=H'136'               OFFSET IN SLOTS ARRAY
-         LA    4,28(2,5)               R4 -> TARGET STRUCT WTO_SLOT
+* CLAIM NEXT RING BUFFER SLOT ATOMICALLY USING COMPARE-AND-SWAP (CS)
+CLAIMLP  DS    0H
+         L     10,12(,5)               R10 = CURRENT HEAD_IDX
+         L     11,16(,5)               R11 = CURRENT TAIL_IDX
+         LR    14,10
+         LA    14,1(,14)               NEXT HEAD = HEAD + 1
+         N     14,=F'63'               WRAP MODULO 64
+         CR    14,11                   IS RING BUFFER FULL?
+         BE    RINGFULL                YES, INCREMENT DROP COUNTER
+         CS    10,14,12(5)             ATOMICALLY ADVANCE HEAD_IDX
+         BNE   CLAIMLP                 CONTENTION, RETRY
 *
-         STH   7,2(,4)                 STORE TEXT_LEN
-         MVC   4(4,4),0(9)             COPY DESC_CODES + ROUTE_CODES
-         MVI   8(4),C' '               BLANK-PAD TEXT BUFFER
-         MVC   9(125,4),8(4)
-         BCTR  7,0                     DECREMENT LENGTH FOR EX MVC
-         EX    7,COPYTEXT              COPY EBCDIC TEXT INTO SLOT
+* COMPUTE SLOT ADDRESS: CSA + 28 + (R10 * 136)
+         LR    14,10
+         MH    14,=H'136'              SLOT OFFSET
+         LA    15,28(14,5)             R15 -> TARGET SLOT IN CSA
 *
-* STORE ISSUER 2-BYTE ASID AT SLOT+134 (0 IF NO ASCB)
-         XC    134(2,4),134(4)         DEFAULT ASID = 0
-         L     2,548                   R2 -> PSAAOLD (CURRENT ASCB)
-         LTR   2,2
-         BZ    SETREADY
-         MVC   134(2,4),36(2)          COPY ASCBASID (ASCB+X'24')
+* POPULATE SLOT HEADER AND MESSAGE TEXT
+         ST    8,0(,15)                STORE MESSAGE LENGTH
+         MVC   4(4,15),16(6)           COPY WQE ROUTING/DESC FLAGS
+         XC    8(128,15),8(15)         CLEAR 128-BYTE TEXT BUFFER
+         LTR   8,8                     NON-ZERO LENGTH?
+         BNP   POSTSTC
+         LR    14,8
+         BCTR  14,0                    LENGTH - 1 FOR EX MVC
+         EX    14,CPYTEXT              COPY WTO TEXT INTO CSA SLOT
+         B     POSTSTC
 *
-SETREADY DS    0H
-         MVC   0(2,4),=H'1'            MARK SLOT READY (SEQ = 1)
+CPYTEXT  MVC   8(0,15),0(7)            EXECUTED TEXT COPY
 *
-* WAKE UP STARTED TASK VIA REENTRANT CROSS-MEMORY POST (MF=E)
-         LA    1,20(,13)               USE CALLER SAVE AREA WORDS
-         MVC   0(POSTLLEN,1),POSTL     COPY MF=L TEMPLATE TO DYNAMIC
-         L     2,8(,5)                 STC WORK ECB ADDRESS
-         L     3,4(,5)                 STC ASCB ADDRESS
-         POST  (2),0,ASCB=(3),ERRET=EXIT,MF=(E,(1))
+RINGFULL DS    0H
+         L     10,20(,5)               LOAD DROP_CNT
+         LA    11,1(,10)
+         CS    10,11,20(5)             INCREMENT DROP_CNT ATOMICALLY
+         BNE   RINGFULL
          B     EXIT
 *
-COPYTEXT MVC   8(0,4),0(6)             EXECUTED TEXT COPY
+*-------------------------------------------------------------------*
+* STEP 3: WAKE UP WTOMON VIA REENTRANT CROSS-MEMORY POST            *
+*-------------------------------------------------------------------*
+POSTSTC  DS    0H
+         L     3,4(,5)                 RELOAD STC_ASCB
+         LTR   3,3                     STILL ACTIVE?
+         BZ    EXIT                    NO, SKIP POST
+         LA    1,20(,13)               SCRATCH WORDS IN SAVE AREA
+         MVC   0(POSTLLEN,1),POSTL     COPY MF=L TEMPLATE
+         LA    2,8(,5)                 R2 -> STC_ECB IN CSA (CSA+8)
+         POST  (2),0,ASCB=(3),ERRET=POSTERR,MF=(E,(1))
+         B     EXIT
 *
-FULLDROP DS    0H
-         L     2,20(,5)                INCREMENT DROPPED COUNTER
-DROPLOOP DS    0H
-         LR    3,2
-         LA    3,1(,3)
-         CS    2,3,20(5)
-         BNE   DROPLOOP
+*-------------------------------------------------------------------*
+* STANDALONE ERRET ROUTINE FOR CROSS-MEMORY POST                    *
+*-------------------------------------------------------------------*
+POSTERR  DS    0H
+         BR    14                      RETURN DIRECTLY TO POST SVC
+*
+*-------------------------------------------------------------------*
+* SUBROUTINE: ISSUE CONSOLE COMMAND VIA SVC 34                      *
+*-------------------------------------------------------------------*
+ISSUECMD DS    0H
+         LA    1,36(,13)               SCRATCH AREA FOR SVC 34
+         XC    0(20,1),0(1)            ZERO COMMAND BUFFER
+         MVC   0(4,1),=AL2(18,0)       LENGTH=18, FLAGS=0
+         MVC   4(14,1),10(9)           COPY 14-BYTE COMMAND TEXT
+         SR    0,0                     UCMID = 0 (MASTER CONSOLE)
+         SVC   34                      ISSUE OPERATOR COMMAND
+         BR    11                      RETURN TO RULE HANDLER
 *
 EXIT     DS    0H
-         LM    14,12,12(13)            RESTORE REGISTERS
-         BR    14                      RETURN TO COMMTASK
+         LM    14,12,12(13)            RESTORE CALLER REGISTERS
+         BR    14                      RETURN TO MVS WTO PROCESSOR
 *
-*---------------------------------------------------------------------*
-* READ-ONLY TEMPLATE FOR CROSS-MEMORY POST                            *
-*---------------------------------------------------------------------*
-POSTL    POST  0,ASCB=0,ERRET=EXIT,MF=L
+*-------------------------------------------------------------------*
+* STATIC CONSTANTS AND RULE TABLE                                   *
+*-------------------------------------------------------------------*
+POSTL    POST  0,ASCB=0,ERRET=POSTERR,MF=L
 POSTLLEN EQU   *-POSTL
 *
-*---------------------------------------------------------------------*
-* FILTER RULE TABLE (16 BYTES PER ENTRY)                              *
-*   +0  (1B): PREFIX LENGTH (X'FF' = END OF TABLE)                    *
-*   +1 (10B): MESSAGE ID PREFIX (PADDED WITH BLANKS)                  *
-*   +11 (1B): ACTION (X'80'=SUPPRESS, X'40'=REPLACE DESC/ROUTCDE)     *
-*   +12 (2B): NEW DESCRIPTOR CODES (IF X'40')                         *
-*   +14 (2B): NEW ROUTING CODES (IF X'40')                            *
-*---------------------------------------------------------------------*
-RULES    DS    0H
-         DC    AL1(7),CL10'IEF403I',X'80',XL4'00000000'
-         DC    AL1(7),CL10'IEF404I',X'40',X'0400',X'4000'
-         DC    X'FF'
-*
-*---------------------------------------------------------------------*
-* AUTO-COMMAND / WTOR REPLY TABLE (48 BYTES PER ENTRY)                *
-*   +0  (1B): PREFIX LENGTH (X'FF' = END OF TABLE)                    *
-*   +1 (10B): MESSAGE ID PREFIX (PADDED WITH BLANKS)                  *
-*   +11 (1B): TYPE (X'00'=OPERATOR CMD, X'80'=WTOR REPLY 'R XX,...')  *
-*   +12 (1B): COMMAND OR REPLY PAYLOAD LENGTH (MAX 34)                *
-*   +13(35B): COMMAND OR REPLY TEXT (PADDED WITH BLANKS)              *
-*---------------------------------------------------------------------*
-CMDTAB   DS    0H
-* IST020I (VTAM INITIALIZATION COMPLETE) -> ISSUE 'S TSO'
-         DC    AL1(7),CL10'IST020I',X'00',AL1(5),CL35'S TSO'
-* IKT010D (TCAS CLSDST PASS / SHUTDOWN WTOR) -> REPLY 'R XX,U'
-         DC    AL1(7),CL10'IKT010D',X'80',AL1(1),CL35'U'
-         DC    X'FF'
+* RULE FORMAT (24 BYTES EACH):
+*   +00 (1B): FLAGS (80=SUPPRESS, 40=CMD, 20=NOQUEUE, FF=END)
+*   +01 (1B): PREFIX LENGTH (1..8)
+*   +02 (8B): MESSAGE ID PREFIX
+*   +10 (14B): OPERATOR COMMAND / WTOR REPLY TEXT
+RULETBL  DS    0F
+         DC    X'40',AL1(7),CL8'IST020I ',CL14'S TSO         '
+         DC    X'40',AL1(7),CL8'IKT010D ',CL14'R 00,U        '
+         DC    X'FF',AL1(0),CL8'        ',CL14'              '
          LTORG
          END   IEECVXIT
 ><

@@ -1,48 +1,42 @@
-/* wtoq.h - Shared CSA Ring Buffer and Operator Command Definitions */
 #ifndef WTOQ_H
 #define WTOQ_H
 
-#define WTOQ_SLOTS      64
-#define WTOQ_MAX_TEXT   126
-#define WTOQ_MAX_CMD    126
+/* Ring buffer geometry (must match IEECVXIT and WTOQSUP.S) */
+#define WTOQ_SLOTS        64
+#define WTOQ_TEXT_MAX     128
+#define WTOQ_MAX_CMD      128
+#define WAIT_TIMEOUT_CS   500   /* 5 seconds (500 centiseconds) */
 
-/* Named return codes for WTOQWAIT() */
-enum wtoq_wait_rc {
-    WTOQ_WAIT_WTO     = 0,  /* Queued WTO arrived in CSA ring buffer */
-    WTOQ_WAIT_STOP    = 1,  /* Operator issued P (STOP) command      */
-    WTOQ_WAIT_MODIFY  = 2,  /* Operator issued F (MODIFY) command    */
-    WTOQ_WAIT_TIMEOUT = 3   /* Timeout interval expired              */
-};
+/* Return codes from WTOQWAIT() */
+#define WTOQ_WAIT_WORK    1
+#define WTOQ_WAIT_MODIFY  2
+#define WTOQ_WAIT_STOP    3
+#define WTOQ_WAIT_TIMEOUT 4
 
+/* Single 136-byte ring buffer slot in CSA (SP=241) */
 struct wto_slot {
-    unsigned short seq;                 /* Non-zero when slot is ready */
-    unsigned short text_len;            /* Length of message text      */
-    unsigned short desc_codes;          /* Descriptor codes (2 bytes)  */
-    unsigned short route_codes;         /* Routing codes (2 bytes)     */
-    char           text[WTOQ_MAX_TEXT]; /* EBCDIC message text         */
-    unsigned short asid;                /* Issuer 2-byte ASID          */
+    unsigned int  seq;                  /* +00: Message length / ready flag */
+    unsigned int  flags;                /* +04: WQE routing/desc flags      */
+    char          text[WTOQ_TEXT_MAX];  /* +08: Message text (128 bytes)    */
 };
 
+/* 8732-byte CSA control block anchored at CVTUSER (CVT+0xCC) */
 struct wto_queue {
-    char            eye[4];             /* "WTOQ"                      */
-    unsigned int    stc_ascb;           /* Started Task ASCB address   */
-    unsigned int    stc_ecb;            /* Started Task Work ECB addr  */
-    unsigned int    write_idx;          /* Next slot index (CS updated)*/
-    unsigned int    read_idx;           /* Consumer slot index         */
-    unsigned int    dropped;            /* Count of dropped messages   */
-    unsigned short  stc_asid;           /* Started Task 2-byte ASID    */
-    unsigned short  pad;                /* Keep 28-byte header aligned */
-    struct wto_slot slots[WTOQ_SLOTS];
+    char             eye[4];            /* +00: "WTOQ"                      */
+    void            *stc_ascb;          /* +04: Target ASCB (0 = inactive)  */
+    unsigned int     stc_ecb;           /* +08: Cross-Memory ECB in CSA     */
+    unsigned int     write_idx;         /* +12: Producer index (0..63)      */
+    unsigned int     read_idx;          /* +16: Consumer index (0..63)      */
+    unsigned int     drop_cnt;          /* +20: Dropped WTO counter         */
+    unsigned short   stc_asid;          /* +24: Started task ASID           */
+    unsigned short   reserved;          /* +26: Reserved alignment padding  */
+    struct wto_slot  slots[WTOQ_SLOTS]; /* +28: 64 * 136 = 8704 bytes       */
 };
 
-/* User-implemented handlers in wtohndl.c */
-void handle_wto(const struct wto_slot *msg, unsigned short my_asid);
-void handle_operator_command(const char *cmd, const struct wto_queue *q);
+/* Assembler helper prototypes in WTOQSUP.S */
+struct wto_queue *WTOQINIT(void);
+void WTOQMSG(const char *msg);
+int  WTOQWAIT(char *cmd_buf, int max_len, int timeout_cs);
+void WTOQTERM(struct wto_queue *q);
 
-/* Assembler helpers in wtoqsup.s */
-extern struct wto_queue *WTOQINIT(void);
-extern int               WTOQWAIT(char *cmd_buf, int max_len, int timeout_cs);
-extern void              WTOQTERM(struct wto_queue *q);
-extern void              WTOQMSG(const char *msg);
-
-#endif
+#endif /* WTOQ_H */

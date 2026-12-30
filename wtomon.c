@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include "wtoq.h"
+#include "wtohndl.h"
 
 /* Default wait timeout in hundredths of a second (500 = 5.00s, 0 = forever) */
 #define WAIT_TIMEOUT_CS 500
