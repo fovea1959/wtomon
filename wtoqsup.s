@@ -345,13 +345,18 @@ TERMEXIT DS    0H
          BR    14
 *
 *-------------------------------------------------------------------*
-* STIMER EXIT ROUTINE                                               *
+* STIMER EXIT ROUTINE (RUNS ASYNCHRONOUSLY IN SUPERVISOR STATE)     *
 *-------------------------------------------------------------------*
 TIMEXIT  DS    0H
          STM   14,12,12(13)
          BALR  12,0
          USING *,12
+         LA    11,TIMSAVE              SEPARATE SAVE AREA FOR EXIT
+         ST    13,4(,11)
+         ST    11,8(,13)
+         LR    13,11
          POST  TIMERECB                WAKE UP MAIN TASK
+         L     13,4(,13)
          LM    14,12,12(13)
          BR    14
 *
@@ -359,14 +364,15 @@ TIMEXIT  DS    0H
 * DATA AREAS                                                        *
 *-------------------------------------------------------------------*
 SAVEAREA DS    18F
+TIMSAVE  DS    18F
 CSAPTR   DS    F
 COMMADDR DS    F
 ECBLIST  DS    3F
 TIMERECB DS    F
 TMODUR   DS    F
 TMOACTV  DS    X
-WTOBUF   DS    0F
-         DC    AL2(124,0)
+         DS    0F
+WTOBUF   DC    AL2(124,0)
          DC    CL120' '
          LTORG
          END   WTOQSUP
