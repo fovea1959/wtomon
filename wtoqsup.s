@@ -1,381 +1,414 @@
-WTOQSUP  TITLE 'WTOMON ASSEMBLER HELPERS - CSA QUEUE, WAIT, QEDIT'
+WTOQSUP  TITLE 'MVS 3.8J CSA WTO QUEUE HELPERS - DSECT (WTOQSUP-V19)'
 *===================================================================*
-* MODULE:  WTOQSUP (CALLED BY CC370 C CODE IN WTOMON STARTED TASK)  *
-*                                                                   *
-* EXACT C INTERFACES MATCHING WTOQ.H / WTOMON.C:                    *
-*   1. struct wto_queue *WTOQINIT(void);                            *
-*   2. void WTOQMSG(const char *msg);  (ISSUES WTO TO CONSOLE)      *
-*   3. int  WTOQWAIT(char *cmd_buf, int max_len, int timeout_cs);   *
-*      RETURNS: 1 = WTO WORK, 2 = MODIFY (F), 3 = STOP (P),         *
-*               4 = TIMEOUT                                         *
-*   4. void WTOQACK(struct wto_queue *q, unsigned int idx,          *
-*                   unsigned int next_idx);                         *
-*   5. void WTOQTERM(struct wto_queue *q);                          *
-*                                                                   *
-* CSA HEADER LAYOUT (8988 BYTES IN SP=241, ANCHORED AT CVTUSER):    *
-*   +00 (4B): EYECATCHER 'WTOQ'                                     *
-*   +04 (4B): STC_ASCB (0 = INACTIVE)                               *
-*   +08 (4B): STC_ECB  (CROSS-MEMORY POST ECB IN CSA)               *
-*   +12 (4B): WRITE_IDX (PRODUCER INDEX, 0..63)                     *
-*   +16 (4B): READ_IDX  (CONSUMER INDEX, 0..63)                     *
-*   +20 (4B): DROPPED   (DROPPED WTO COUNTER)                       *
-*   +24 (2B): STC_ASID                                              *
-*   +26 (2B): RESERVED                                              *
-*   +28 (8960B): 64 * 140-BYTE RING BUFFER SLOTS                    *
+* FILE:    WTOQSUP-V19.S                                            *
+* MODULE:  WTOQSUP (CC370 ASSEMBLER HELPERS FOR WTOMON)               *
 *===================================================================*
-WTOQSUP  CSECT
 *
-*-------------------------------------------------------------------*
-* STRUCT WTO_QUEUE *WTOQINIT(VOID)                                  *
-*-------------------------------------------------------------------*
+NUMSLOTS EQU   64                      NUMBER OF RING BUFFER SLOTS
+SLOTMASK EQU   NUMSLOTS-1              POWER-OF-TWO WRAP MASK (63)
+SLOTSIZE EQU   140                     BYTES PER RING BUFFER SLOT
+*
+WTOQHDR  DSECT
+WQHEYE   DS    CL4                     +00: EYECATCHER 'WTOQ'
+WQHASCB  DS    A                       +04: STC_ASCB ADDRESS
+WQHECB   DS    F                       +08: CROSS-MEMORY POST ECB
+WQHWRIDX DS    F                       +0C: WRITE_IDX (0..NUMSLOTS-1)
+WQHRDIDX DS    F                       +10: READ_IDX  (0..NUMSLOTS-1)
+WQHDROP  DS    F                       +14: DROPPED WTO COUNTER
+WQHASID  DS    H                       +18: STC_ASID
+WQHRSV   DS    H                       +1A: RESERVED PADDING
+WQHSLTA  DS    0F                      +1C: START OF SLOT ARRAY
+HDRSIZE  EQU   WQHSLTA-WTOQHDR         CSA HEADER SIZE (28 BYTES)
+CSASIZE  EQU   HDRSIZE+(NUMSLOTS*SLOTSIZE) TOTAL CSA SIZE (8988 BYTES)
+*
+WTOSLOT  DSECT
+WSLSEQ   DS    F                       +00: MESSAGE LEN (0 = FREE)
+WSLROUT  DS    H                       +04: ROUTING CODES
+WSLDESC  DS    H                       +06: DESCRIPTOR CODES
+WSLASID  DS    H                       +08: ISSUER ASID
+WSLRSV   DS    H                       +0A: RESERVED PADDING
+WSLTEXT  DS    CL128                   +0C: 128-BYTE EBCDIC TEXT
+*
+WTOQSUP  CSECT
          ENTRY WTOQINIT
+         ENTRY WTOQMSG
+         ENTRY WTOQWAIT
+         ENTRY WTOQACK
+         ENTRY QTOQACK
+         ENTRY WTOQTERM
+*
 WTOQINIT DS    0H
          STM   14,12,12(13)
          BALR  12,0
          USING *,12
-         LA    11,SAVEAREA
-         ST    13,4(,11)
-         ST    11,8(,13)
-         LR    13,11
+         ST    13,SAVEINIT+4
+         LA    13,SAVEINIT
 *
          MODESET KEY=ZERO,MODE=SUP
 *
          L     2,16                    R2 -> CVT (PSA+X'10')
          L     5,204(,2)               R5 -> CVTUSER (CVT+X'CC')
-         LTR   5,5                     ALREADY ANCHORED?
-         BZ    ALLOCNEW                NO, ALLOCATE NEW CSA BLOCK
-         CLC   0(4,5),=CL4'WTOQ'       VALID EYECATCHER?
-         BE    REUSECSA                YES, REUSE EXISTING BLOCK
+         USING WTOQHDR,5
+         LTR   5,5
+         BZ    ALLOCNEW
+         CLC   WQHEYE(4),=CL4'WTOQ'    ALREADY ALLOCATED?
+         BE    REUSECSA
 *
 ALLOCNEW DS    0H
-         GETMAIN RU,LV=8988,SP=241     28B HEADER + 64 * 140B SLOTS
+         GETMAIN RU,LV=CSASIZE,SP=241
          LR    5,1                     R5 -> NEW CSA BLOCK
          LR    2,5
-         L     3,=F'8988'
+         L     3,=A(CSASIZE)
          SR    4,4
          SR    15,15
          MVCL  2,14                    ZERO ENTIRE CSA BLOCK
-         MVC   0(4,5),=CL4'WTOQ'       SET EYECATCHER
-         L     2,16                    R2 -> CVT
+*
+         MVC   WQHEYE(4),=CL4'WTOQ'    SET EYECATCHER
+         L     2,16
          ST    5,204(,2)               ANCHOR IN CVTUSER
-         B     SETACTV
+         B     ACTIVATE
 *
 REUSECSA DS    0H
-         XC    4(4,5),4(5)             PAUSE IEECVXIT POSTS FIRST
-         XC    8(4,5),8(5)             CLEAR CSA WORK ECB
-         L     10,12(,5)               SYNC READ_IDX TO WRITE_IDX
-         ST    10,16(,5)               FLUSH STALE UNREAD MESSAGES
+         XC    WQHASCB(4),WQHASCB      PAUSE IEECVXIT POSTS
+         XC    WQHECB(4),WQHECB        CLEAR CSA WORK ECB
+         L     2,WQHWRIDX              SYNC READ_IDX = WRITE_IDX
+         ST    2,WQHRDIDX
 *
-SETACTV  DS    0H
-         ST    5,CSAPTR                SAVE CSA POINTER LOCALLY
-         XC    8(4,5),8(5)             ENSURE CSA WORK ECB IS ZERO
-         L     2,548                   PSAAOLD (CURRENT STC ASCB)
-         MVC   24(2,5),36(2)           SAVE 2-BYTE ASID (ASCB+X'24')
-         ST    2,4(,5)                 ACTIVATE STC_ASCB LAST
+ACTIVATE DS    0H
+         ST    5,CSAPTR
+         L     2,548                   PSAAOLD (OUR ASCB)
+         LH    3,36(,2)                LOAD 2-BYTE ASID (ASCB+X'24')
+         STH   3,WQHASID               SAVE STC_ASID IN CSA HEADER
+         XC    WQHECB(4),WQHECB        CLEAR CSA WORK ECB
+         ST    2,WQHASCB               STORE STC_ASCB LAST
 *
-* INITIALIZE CONSOLE COMMUNICATIONS (EXTRACT + QEDIT)
+         XC    COMMADDR(4),COMMADDR
          EXTRACT COMMADDR,FIELDS=COMM
          L     2,COMMADDR
+         LTR   2,2
+         BZ    NOCOMM
          L     3,0(,2)                 R3 -> CONSOLE ECB
+         LTR   3,3
+         BZ    NOCOMM
          ST    3,ECBLIST               ECBLIST[0] = CONSOLE ECB
-         LA    3,8(,5)                 R3 -> CSA WORK ECB (CSA+8)
-         ST    3,ECBLIST+4             ECBLIST[1] = CSA WORK ECB
-         LA    3,TIMERECB              R3 -> TIMER ECB
-         O     3,=X'80000000'          MARK END OF ECBLIST
-         ST    3,ECBLIST+8             ECBLIST[2] = TIMER ECB (LAST)
+         LA    3,WQHECB                ECBLIST[1] = CSA WORK ECB
+         ST    3,ECBLIST+4
+         LA    3,TIMERECB              ECBLIST[2] = TIMER ECB
+         O     3,=X'80000000'          END-OF-LIST FLAG
+         ST    3,ECBLIST+8
+         MVI   HASCOMM,X'01'
 *
-         L     3,4(,2)                 R3 -> START CIB (COMCIBPT)
+         LA    4,4(,2)                 R4 -> COMCIBPT
+         L     3,0(,4)                 R3 -> START CIB (IF ANY)
          LTR   3,3
          BZ    SETLIMIT
-         LA    4,4(,2)                 R4 -> COMCIBPT
          QEDIT ORIGIN=(4),BLOCK=(3)    FREE START CIB
-SETLIMIT DS    0H
          L     2,COMMADDR
-         LA    4,4(,2)                 R4 -> COMCIBPT
+         LA    4,4(,2)
+SETLIMIT DS    0H
          QEDIT ORIGIN=(4),CIBCTR=5     ALLOW UP TO 5 QUEUED CIBS
+         B     INITDONE
 *
+NOCOMM   DS    0H
+         MVI   HASCOMM,X'00'
+         LA    3,WQHECB                ECBLIST[0] = CSA WORK ECB
+         ST    3,ECBLIST
+         LA    3,TIMERECB              ECBLIST[1] = TIMER ECB
+         O     3,=X'80000000'
+         ST    3,ECBLIST+4
+*
+INITDONE DS    0H
+         DROP  5
          MODESET KEY=NZERO,MODE=PROB
-         LR    15,5                    RETURN CSA POINTER IN R15
+         L     15,CSAPTR               RETURN CSA POINTER IN R15
          L     13,4(,13)
          L     14,12(,13)
          LM    0,12,20(13)
          BR    14
+         DROP  12
 *
-*-------------------------------------------------------------------*
-* VOID WTOQMSG(CONST CHAR *MSG)                                     *
-* ISSUES SINGLE-LINE OPERATOR WTO FROM C STRING                     *
-*-------------------------------------------------------------------*
-         ENTRY WTOQMSG
 WTOQMSG  DS    0H
          STM   14,12,12(13)
          BALR  12,0
          USING *,12
-         LA    11,SAVEAREA
-         ST    13,4(,11)
-         ST    11,8(,13)
-         LR    13,11
+         ST    13,SAVEMSG+4
+         LA    13,SAVEMSG
 *
-         LTR   1,1                     VALID PARM LIST?
-         BZ    WMSGEXIT
-         L     7,0(,1)                 R7 -> NUL-TERMINATED C STRING
-         LTR   7,7                     VALID STRING POINTER?
-         BZ    WMSGEXIT
+         LTR   1,1
+         BZ    MSGDONE
+         L     7,0(,1)                 R7 -> C STRING
+         LTR   7,7
+         BZ    MSGDONE
 *
-* COMPUTE STRING LENGTH UP TO 120 BYTES
-         SR    6,6                     R6 = LENGTH COUNTER
-WMSGLEN  DS    0H
-         CLI   0(7),X'00'              END OF STRING?
-         BE    WMSGGO
-         LA    6,1(,6)
-         LA    7,1(,7)
-         CH    6,=H'120'               MAX WTO TEXT LENGTH
-         BL    WMSGLEN
+         SR    8,8                     R8 = LENGTH COUNTER
+         LR    9,7
+MSGLENLP DS    0H
+         CLI   0(9),X'00'
+         BE    MSGLENOK
+         LA    8,1(,8)
+         LA    9,1(,9)
+         CH    8,=H'120'
+         BL    MSGLENLP
+MSGLENOK DS    0H
+         LTR   8,8
+         BZ    MSGDONE
 *
-WMSGGO   DS    0H
-         LTR   6,6                     EMPTY STRING?
-         BZ    WMSGEXIT
-         L     7,0(,1)                 RELOAD START OF C STRING
-         MVC   WTOBUF+4(120),=CL120' ' PAD WTO BUFFER WITH SPACES
-         LR    14,6
-         BCTR  14,0                    LENGTH - 1 FOR EX MVC
-         EX    14,CPYWTO               COPY MESSAGE TEXT
-         LA    14,4(,6)                TOTAL WTO LENGTH = TEXT + 4
-         STH   14,WTOBUF               STORE HALFWORD LENGTH
-         XC    WTOBUF+2(2),WTOBUF+2    CLEAR MCSFLAGS
-         WTO   MF=(E,WTOBUF)           WRITE TO OPERATOR CONSOLE
-         B     WMSGEXIT
+         MVC   WTOTXT(120),=CL120' '
+         LR    14,8
+         BCTR  14,0
+         EX    14,CPYWTO
+         LA    8,4(,8)                 INCLUDE 4-BYTE WTO HEADER
+         STH   8,WTOLEN
+         WTO   MF=(E,WTOBUF)
 *
-CPYWTO   MVC   WTOBUF+4(0),0(7)        EXECUTED TEXT COPY
-*
-WMSGEXIT DS    0H
+MSGDONE  DS    0H
          L     13,4(,13)
-         LM    14,12,12(13)
+         L     14,12(,13)
+         LM    0,12,20(13)
          BR    14
+CPYWTO   MVC   WTOTXT(0),0(7)
+         DROP  12
 *
-*-------------------------------------------------------------------*
-* INT WTOQWAIT(CHAR *CMD_BUF, INT MAX_LEN, INT TIMEOUT_CS)          *
-* RETURNS: 1 = WTO WORK, 2 = MODIFY (F), 3 = STOP (P), 4 = TIMEOUT  *
-*-------------------------------------------------------------------*
-         ENTRY WTOQWAIT
 WTOQWAIT DS    0H
          STM   14,12,12(13)
          BALR  12,0
          USING *,12
-         LA    11,SAVEAREA
-         ST    13,4(,11)
-         ST    11,8(,13)
-         LR    13,11
+         ST    13,SAVEWAIT+4
+         LA    13,SAVEWAIT
 *
-         L     7,0(,1)                 R7 -> CMD_BUF
-         L     8,4(,1)                 R8 = MAX_LEN
-         L     6,8(,1)                 R6 = TIMEOUT_CS
-         L     5,CSAPTR                R5 -> CSA HEADER
+         SR    7,7                     R7 -> CMD_BUF
+         SR    8,8                     R8 = MAX_LEN
+         L     9,=F'500'               DEFAULT TIMEOUT = 500 CS
+         LTR   1,1
+         BZ    ARGSOK
+         L     7,0(,1)
+         L     8,4(,1)
+         L     9,8(,1)
+         LTR   9,9
+         BP    ARGSOK
+         L     9,=F'500'
+ARGSOK   DS    0H
+         ST    9,TMODUR
+*
+         L     5,CSAPTR
          LTR   5,5
          BZ    RETSTOP
+         USING WTOQHDR,5
 *
-* CLEAR CSA ECB BEFORE CHECKING WRITE_IDX != READ_IDX (RACE-FREE)
-         MODESET KEY=ZERO,MODE=SUP
-         XC    8(4,5),8(5)             CLEAR CSA ECB BEFORE CHECK
-         MODESET KEY=NZERO,MODE=PROB
-*
-         L     10,12(,5)               WRITE_IDX
-         C     10,16(,5)               COMPARE WITH READ_IDX
-         BNE   RETWORK                 MESSAGES ALREADY QUEUED
-*
-* CHECK IF A CONSOLE CIB IS ALREADY QUEUED
+         CLI   HASCOMM,X'01'
+         BNE   ARMWORK
          L     2,COMMADDR
          L     3,4(,2)                 COMCIBPT
          LTR   3,3
          BNZ   PROCCIB
 *
-* ARM OPTIONAL STIMER TIMEOUT
-         MVI   TMOACTV,X'00'
-         XC    TIMERECB,TIMERECB
-         LTR   6,6
-         BNP   DOWAIT
-         ST    6,TMODUR
+ARMWORK  DS    0H
+         MODESET KEY=ZERO,MODE=SUP
+         XC    WQHECB(4),WQHECB
+         MODESET KEY=NZERO,MODE=PROB
+*
+         L     2,WQHWRIDX              WRITE_IDX
+         C     2,WQHRDIDX              READ_IDX
+         BNE   RETWORK                 WTO ALREADY QUEUED
+*
+         XC    TIMERECB(4),TIMERECB
          MVI   TMOACTV,X'01'
          STIMER REAL,TIMEXIT,BINTVL=TMODUR
 *
-DOWAIT   DS    0H
-         MODESET KEY=ZERO,MODE=SUP     KEY 0 REQUIRED FOR KEY 0 ECBS
-         WAIT  1,ECBLIST=ECBLIST       WAIT FOR WTO, CMD, OR TIMER
+         MODESET KEY=ZERO,MODE=SUP
+         WAIT  1,ECBLIST=ECBLIST
          MODESET KEY=NZERO,MODE=PROB
 *
          CLI   TMOACTV,X'01'
          BNE   CHKWAKUP
          TM    TIMERECB,X'40'
          BO    CHKWAKUP
-         TTIMER CANCEL                 CANCEL UNEXPIRED TIMER
-*
+         TTIMER CANCEL
 CHKWAKUP DS    0H
+         MVI   TMOACTV,X'00'
+*
+         CLI   HASCOMM,X'01'
+         BNE   CHKWORK
          L     2,COMMADDR
          L     3,4(,2)                 COMCIBPT
          LTR   3,3
-         BNZ   PROCCIB                 CONSOLE COMMAND ARRIVED
+         BNZ   PROCCIB
 *
-         TM    8(5),X'40'              DID CSA WORK ECB POST?
-         BO    RETWORK                 YES, WTO ARRIVED
-         L     10,12(,5)               CHECK WRITE_IDX != READ_IDX
-         C     10,16(,5)
+CHKWORK  DS    0H
+         TM    WQHECB,X'40'
+         BO    RETWORK
+         L     2,WQHWRIDX
+         C     2,WQHRDIDX
          BNE   RETWORK
 *
-         LA    15,4                    RETURN 4 (TIMEOUT)
-         B     WAITEXIT
+         TM    TIMERECB,X'40'
+         BO    RETTMO
+         B     ARMWORK
 *
-* PROCESS AND RELEASE CONSOLE CIB (MODIFY OR STOP)
 PROCCIB  DS    0H
-         LA    9,2                     DEFAULT = MODIFY (2)
-         CLI   4(3),X'40'              CIBVERB == STOP (X'40')?
-         BNE   CHKMOD
-         LA    9,3                     RETURN 3 = STOP
-         B     COPYCIB
-CHKMOD   DS    0H
-         CLI   4(3),X'44'              CIBVERB == MODIFY (X'44')?
-         BE    COPYCIB
-         LA    9,2                     TREAT OTHER VERBS AS MODIFY
+         CLI   4(3),X'40'              STOP (P WTOMON)?
+         BE    DOSTOP
+         CLI   4(3),X'44'              MODIFY (F WTOMON,...)?
+         BNE   FREECIB
 *
-COPYCIB  DS    0H
-         LTR   7,7                     CMD_BUF PROVIDED?
+         LTR   7,7
          BZ    FREECIB
-         LTR   8,8                     MAX_LEN > 0?
+         LTR   8,8
          BNP   FREECIB
-         MVI   0(7),X'00'              DEFAULT EMPTY STRING
-         LH    10,14(,3)               R10 = CIBDATLN (CIB+14)
+         MVI   0(7),X'00'
+         SR    10,10
+         ICM   10,B'0011',14(3)        CIBDATLN (+0E)
          LTR   10,10
          BNP   FREECIB
-         BCTR  8,0                     RESERVE 1 BYTE FOR NUL
-         CR    10,8
-         BNH   CIBLENOK
-         LR    10,8
-CIBLENOK DS    0H
+         LR    11,8
+         BCTR  11,0                    MAX_LEN - 1
+         CR    10,11
+         BNH   CMDLENOK
+         LR    10,11
+CMDLENOK DS    0H
          LTR   10,10
-         BNP   FREECIB
+         BNP   TERMCMD
          LR    14,10
          BCTR  14,0
-         EX    14,CPYCIB               COPY CIBDATA (CIB+16)
+         EX    14,CPYCMD
+TERMCMD  DS    0H
          LA    14,0(10,7)
-         MVI   0(14),X'00'             NUL-TERMINATE CMD_BUF
+         MVI   0(14),X'00'
+*
+         MODESET KEY=ZERO,MODE=SUP
+         L     2,COMMADDR
+         LA    4,4(,2)
+         QEDIT ORIGIN=(4),BLOCK=(3)
+         MODESET KEY=NZERO,MODE=PROB
+         LA    15,2                    WTOQ_WAIT_MODIFY
+         B     WAITEXIT
 *
 FREECIB  DS    0H
-         L     2,COMMADDR
-         LA    4,4(,2)                 R4 -> COMCIBPT
          MODESET KEY=ZERO,MODE=SUP
-         QEDIT ORIGIN=(4),BLOCK=(3)    FREE PROCESSED CIB
+         L     2,COMMADDR
+         LA    4,4(,2)
+         QEDIT ORIGIN=(4),BLOCK=(3)
          MODESET KEY=NZERO,MODE=PROB
-         LR    15,9                    RETURN 2 (MODIFY) OR 3 (STOP)
-         B     WAITEXIT
+         B     ARMWORK
 *
-CPYCIB   MVC   0(0,7),16(3)            EXECUTED CIB DATA COPY
-*
+DOSTOP   DS    0H
+         MODESET KEY=ZERO,MODE=SUP
+         L     2,COMMADDR
+         LA    4,4(,2)
+         QEDIT ORIGIN=(4),BLOCK=(3)
+         MODESET KEY=NZERO,MODE=PROB
 RETSTOP  DS    0H
-         LA    15,3                    RETURN 3 (STOP)
+         LA    15,3                    WTOQ_WAIT_STOP
          B     WAITEXIT
+*
 RETWORK  DS    0H
-         LA    15,1                    RETURN 1 (WTO WORK)
+         LA    15,1                    WTOQ_WAIT_WORK
+         B     WAITEXIT
+*
+RETTMO   DS    0H
+         LA    15,4                    WTOQ_WAIT_TIMEOUT
+*
 WAITEXIT DS    0H
+         DROP  5
          L     13,4(,13)
          L     14,12(,13)
          LM    0,12,20(13)
          BR    14
+CPYCMD   MVC   0(0,7),16(3)
+         DROP  12
+TIMEXIT  DS    0H
+         STM   14,12,12(13)
+         BALR  12,0
+         USING *,12
+         ST    13,SAVETIM+4
+         LA    13,SAVETIM
+         POST  TIMERECB
+         L     13,4(,13)
+         L     14,12(,13)
+         LM    0,12,20(13)
+         BR    14
+         DROP  12
 *
-*-------------------------------------------------------------------*
-* VOID WTOQACK(STRUCT WTO_QUEUE *Q, UNSIGNED INT IDX,               *
-*              UNSIGNED INT NEXT_IDX)                               *
-* CLEARS SLOTS[IDX].SEQ AND UPDATES READ_IDX IN KEY 0 CSA           *
-*-------------------------------------------------------------------*
-         ENTRY WTOQACK
-         ENTRY QTOQACK
 WTOQACK  DS    0H
 QTOQACK  DS    0H
          STM   14,12,12(13)
          BALR  12,0
          USING *,12
-         LA    11,SAVEAREA
-         ST    13,4(,11)
-         ST    11,8(,13)
-         LR    13,11
+         ST    13,SAVEACK+4
+         LA    13,SAVEACK
 *
-         LTR   1,1                     VALID PARM LIST?
+         LTR   1,1
          BZ    ACKEXIT
-         L     5,0(,1)                 R5 -> STRUCT WTO_QUEUE
+         L     5,0(,1)                 R5 -> Q
          LTR   5,5
          BZ    ACKEXIT
-         L     6,4(,1)                 R6 = IDX (0..63)
-         N     6,=F'63'                GUARD BOUNDS MODULO 64
-         L     7,8(,1)                 R7 = NEXT_IDX (0..63)
-         N     7,=F'63'                GUARD BOUNDS MODULO 64
+         USING WTOQHDR,5
+         L     7,4(,1)                 R7 = IDX
+         N     7,=A(SLOTMASK)
+         L     8,8(,1)                 R8 = NEXT_IDX
+         N     8,=A(SLOTMASK)
 *
-* COMPUTE SLOT ADDRESS: CSA + 28 + (IDX * 140)
-         MH    6,=H'140'               140 BYTES PER SLOT
-         LA    6,28(6,5)               R6 -> Q->SLOTS[IDX]
+         LR    9,7
+         MH    9,=AL2(SLOTSIZE)
+         LA    9,WQHSLTA(9)            R9 -> &Q->SLOTS[IDX]
+         USING WTOSLOT,9
 *
          MODESET KEY=ZERO,MODE=SUP
-         XC    0(4,6),0(6)             Q->SLOTS[IDX].SEQ = 0
-         ST    7,16(,5)                Q->READ_IDX = NEXT_IDX
+         XC    WSLSEQ(4),WSLSEQ        Q->SLOTS[IDX].SEQ = 0
+         ST    8,WQHRDIDX              Q->READ_IDX = NEXT_IDX
          MODESET KEY=NZERO,MODE=PROB
+         DROP  5,9
 *
 ACKEXIT  DS    0H
          L     13,4(,13)
-         LM    14,12,12(13)
+         L     14,12(,13)
+         LM    0,12,20(13)
          BR    14
+         DROP  12
 *
-*-------------------------------------------------------------------*
-* VOID WTOQTERM(STRUCT WTO_QUEUE *Q)                                *
-* DEACTIVATE STC_ASCB ON SHUTDOWN SO IEECVXIT STOPS POSTING         *
-*-------------------------------------------------------------------*
-         ENTRY WTOQTERM
 WTOQTERM DS    0H
          STM   14,12,12(13)
          BALR  12,0
          USING *,12
-         LA    11,SAVEAREA
-         ST    13,4(,11)
-         ST    11,8(,13)
-         LR    13,11
+         ST    13,SAVETERM+4
+         LA    13,SAVETERM
 *
          L     5,CSAPTR
          LTR   5,5
-         BZ    TERMEXIT
+         BZ    TERMDONE
+         USING WTOQHDR,5
          MODESET KEY=ZERO,MODE=SUP
-         XC    4(4,5),4(5)             CLEAR STC_ASCB TO STOP POSTS
-         XC    8(4,5),8(5)             CLEAR CSA WORK ECB
+         XC    WQHASCB(4),WQHASCB      CLEAR STC_ASCB
+         XC    WQHECB(4),WQHECB        CLEAR CSA WORK ECB
          MODESET KEY=NZERO,MODE=PROB
-TERMEXIT DS    0H
-         L     13,4(,13)
-         LM    14,12,12(13)
-         BR    14
+         DROP  5
 *
-*-------------------------------------------------------------------*
-* STIMER EXIT ROUTINE (RUNS ASYNCHRONOUSLY IN SUPERVISOR STATE)     *
-*-------------------------------------------------------------------*
-TIMEXIT  DS    0H
-         STM   14,12,12(13)
-         BALR  12,0
-         USING *,12
-         LA    11,TIMSAVE              SEPARATE SAVE AREA FOR EXIT
-         ST    13,4(,11)
-         ST    11,8(,13)
-         LR    13,11
-         POST  TIMERECB                WAKE UP MAIN TASK
+TERMDONE DS    0H
          L     13,4(,13)
-         LM    14,12,12(13)
+         L     14,12(,13)
+         LM    0,12,20(13)
          BR    14
+         DROP  12
 *
-*-------------------------------------------------------------------*
-* DATA AREAS                                                        *
-*-------------------------------------------------------------------*
-SAVEAREA DS    18F
-TIMSAVE  DS    18F
-CSAPTR   DS    F
-COMMADDR DS    F
+SAVEINIT DS    18F
+SAVEMSG  DS    18F
+SAVEWAIT DS    18F
+SAVEACK  DS    18F
+SAVETERM DS    18F
+SAVETIM  DS    18F
+CSAPTR   DC    F'0'
+COMMADDR DC    F'0'
          DS    0F
 ECBLIST  DS    3F
-TIMERECB DS    F
-TMODUR   DS    F
-TMOACTV  DS    X
+TIMERECB DC    F'0'
+TMODUR   DC    F'500'
+TMOACTV  DC    X'00'
+HASCOMM  DC    X'00'
+*
          DS    0F
-WTOBUF   DC    AL2(124,0)
-         DC    CL120' '
+WTOBUF   DS    0CL124
+WTOLEN   DC    H'4'
+WTOFLGS  DC    H'0'
+WTOTXT   DC    CL120' '
          LTORG
          END   WTOQSUP

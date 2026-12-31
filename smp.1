@@ -1,0 +1,12 @@
+//MVSMON  JOB  (SMP),
+//             'WTOMON IEECVXIT',
+//             CLASS=A,
+//             MSGCLASS=X,
+//             MSGLEVEL=0, // (1,1),
+//             REGION=4096K
+//*********************************************************************
+//ADD1    EXEC PGM=IEBUPDTE,PARM=NEW
+//SYSPRINT DD  SYSOUT=*
+//SYSUT2   DD  DISP=SHR,DSN=SYS1.UMODSRC
+//SYSIN    DD  DATA,DLM='><'
+./ ADD NAME=IEECVXIT

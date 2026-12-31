@@ -1,0 +1,48 @@
+><
+//*********************************************************************
+//ADD2    EXEC PGM=IEBUPDTE,PARM=NEW
+//SYSPRINT DD  SYSOUT=*
+//SYSUT2   DD  DISP=SHR,DSN=SYS1.UMODCNTL
+//SYSIN    DD  DATA,DLM='><'
+./ ADD NAME=ZDW0001
+//ZDW0001 JOB  (SMP),
+//             'INSTALL ZDW0001',
+//             CLASS=A,
+//             MSGCLASS=F,
+//             MSGLEVEL=0,  // (1,1),
+//             REGION=4096K
+//*********************************************************************
+//*
+//* Name: SYS1.UMODCNTL(ZDW0001)
+//*
+//* Desc: INSTALL USERMOD ZDW0001
+//*       Add IEECVXIT module for WTOMON
+//*
+//*********************************************************************
+//*
+//SMPASM  EXEC SMPASM,M=IEECVXIT
+//ASM.SYSLIB DD
+//         DD
+//         DD
+//         DD
+//         DD
+//         DD
+//         DD  DSN=SYS2.MACLIB,DISP=SHR
+//RECAPP  EXEC SMPAPP,COND=(0,NE)
+//SMPPTFIN DD  *
+++USERMOD(ZDW0001).
+++VER(Z038) FMID(EBB1102).
+++MOD(IEECVXIT) TXLIB(UMODOBJ).
+//SMPCNTL  DD  *
+ RESTORE SELECT(ZDW0001).
+ RESETRC.
+ REJECT SELECT(ZDW0001).
+ RESETRC.
+ RECEIVE SELECT(ZDW0001).
+ APPLY SELECT(ZDW0001).
+><
+//SUBMIT  EXEC PGM=IEBGENER,COND=(0,NE)
+//SYSPRINT DD  DUMMY
+//SYSIN    DD  DUMMY
+//SYSUT1   DD  DISP=SHR,DSN=SYS1.UMODCNTL(ZDW0001)
+//SYSUT2   DD  SYSOUT=(A,INTRDR)

@@ -1,24 +1,50 @@
-IEECVXIT TITLE 'MVS 3.8J WTO USER EXIT - R1 -> A(EXITPARM)'
+IEECVXIT TITLE 'MVS 3.8J WTO USER EXIT - DSECT (IEECVXIT-V28)'
 *===================================================================*
+* FILE:    IEECVXIT-V28.S                                           *
 * MODULE:  IEECVXIT (LPA WTO INSTALLATION EXIT FOR MVS 3.8J)        *
 *                                                                   *
-* EXACT PARAMETER LIST PROVED BY V23 HEX DUMP:                      *
-*   - IN V23, WE DID 'LR 6,1' (TREATING R1 AS EXITPARM ITSELF),     *
-*     AND OFFSET +00 OF THE DUMP WAS '009D0D24'!                    *
-*   - '009D0D24' IS A 24-BIT POINTER IN SQA/LSQA (0x009D0D24) —     *
-*     WHICH IS A(EXITPARM)!!                                        *
-*   - R1 POINTS TO A 1-WORD PARAMETER LIST:                         *
-*       0(,1) -> A(EXITPARM)  (136-BYTE STRUCTURE AT 009D0D24!)     *
-*   - THAT'S WHY V23 SAW '009D0D24' AT +00000 AND '009D0C8A' AT     *
-*     +00024 (R1 WAS THE CALLER'S REGISTER/PARMLIST AREA)!          *
-*   - DEREFERENCING 'L 6,0(,1)' LOADS 009D0D24 INTO R6, WHICH       *
-*     POINTS DIRECTLY TO EXITPARM:                                  *
-*       +00 (128B): CHAR TEXT[128]  (SPACE-PADDED MESSAGE TEXT)     *
-*       +80 (2B):   UNSIGNED SHORT ROUT (0 = SUPPRESS WTO)          *
-*       +82 (2B):   UNSIGNED SHORT RSV1                             *
-*       +84 (2B):   UNSIGNED SHORT DESC                             *
-*       +86 (2B):   UNSIGNED SHORT RSV2                             *
+* USES WTOQHDR, WTOSLOT, AND EXITPARM DSECTS MAPPING THE EXACT      *
+* 28-BYTE HEADER / 8988-BYTE CSA LAYOUT FROM WTOQ-V5.H.             *
 *===================================================================*
+*
+* RING BUFFER GEOMETRY CONSTANTS
+NUMSLOTS EQU   64                      NUMBER OF RING BUFFER SLOTS
+SLOTMASK EQU   NUMSLOTS-1              POWER-OF-TWO WRAP MASK (63)
+SLOTSIZE EQU   140                     BYTES PER RING BUFFER SLOT
+*
+*-------------------------------------------------------------------*
+* CSA RING BUFFER & EXITPARM DSECT DEFINITIONS                      *
+*-------------------------------------------------------------------*
+WTOQHDR  DSECT
+WQHEYE   DS    CL4                     +00: EYECATCHER 'WTOQ'
+WQHASCB  DS    A                       +04: STC_ASCB ADDRESS
+WQHECB   DS    F                       +08: CROSS-MEMORY POST ECB
+WQHWRIDX DS    F                       +0C: WRITE_IDX (0..NUMSLOTS-1)
+WQHRDIDX DS    F                       +10: READ_IDX  (0..NUMSLOTS-1)
+WQHDROP  DS    F                       +14: DROPPED WTO COUNTER
+WQHASID  DS    H                       +18: STC_ASID
+WQHRSV   DS    H                       +1A: RESERVED PADDING
+WQHSLTA  DS    0F                      +1C: START OF SLOT ARRAY
+HDRSIZE  EQU   WQHSLTA-WTOQHDR         CSA HEADER SIZE (28 BYTES)
+*
+WTOSLOT  DSECT
+WSLSEQ   DS    F                       +00: MESSAGE LEN (0 = FREE)
+WSLROUT  DS    H                       +04: ROUTING CODES
+WSLDESC  DS    H                       +06: DESCRIPTOR CODES
+WSLASID  DS    H                       +08: ISSUER ASID
+WSLRSV   DS    H                       +0A: RESERVED PADDING
+WSLTEXT  DS    CL128                   +0C: 128-BYTE EBCDIC TEXT
+*
+EXITPARM DSECT
+EPXTEXT  DS    CL128                   +00: SPACE-PADDED MESSAGE TEXT
+EPXROUT  DS    H                       +80: ROUTING CODES (0=SUPPRESS)
+EPXRSV1  DS    H                       +82: RESERVED
+EPXDESC  DS    H                       +84: DESCRIPTOR CODES
+EPXRSV2  DS    H                       +86: RESERVED
+*
+*-------------------------------------------------------------------*
+* EXECUTABLE CSECT                                                  *
+*-------------------------------------------------------------------*
 IEECVXIT CSECT
          STM   14,12,12(13)            SAVE CALLER REGISTERS
          BALR  12,0                    ESTABLISH BASE REGISTER
@@ -29,12 +55,13 @@ IEECVXIT CSECT
          L     6,0(,1)                 R6 -> 136-BYTE EXITPARM
          LTR   6,6                     VALID EXITPARM POINTER?
          BZ    EXIT                    NO, RETURN IMMEDIATELY
+         USING EXITPARM,6
 *
 *-------------------------------------------------------------------*
-* STEP 1: COMPUTE TRIMMED MESSAGE LENGTH (1..128) FROM TEXT[128]    *
+* STEP 1: COMPUTE TRIMMED MESSAGE LENGTH (1..128) FROM EPXTEXT      *
 *-------------------------------------------------------------------*
-         LA    10,128                  START AT END OF 128-BYTE TEXT
-         LA    15,127(,6)              R15 -> LAST BYTE TEXT[127]
+         LA    10,L'EPXTEXT            START AT END OF 128-BYTE TEXT
+         LA    15,EPXTEXT+L'EPXTEXT-1  R15 -> LAST BYTE OF EPXTEXT
 TRIMLP   DS    0H
          CLI   0(15),C' '              TRAILING SPACE?
          BNE   CHKZERO                 NO, CHECK FOR NUL
@@ -51,9 +78,6 @@ LENOK    DS    0H
 *
 *-------------------------------------------------------------------*
 * STEP 2: STATIC RULE TABLE (SUPPRESS OR ALTER ROUT / DESC CODES)   *
-*   IN EXITPARM:                                                    *
-*     +128 (X'80'): ROUT (SET TO 0 TO SUPPRESS WTO)                 *
-*     +132 (X'84'): DESC                                            *
 *-------------------------------------------------------------------*
          LA    9,RULES                 R9 -> FIRST RULE ENTRY
 RULELOOP DS    0H
@@ -66,22 +90,22 @@ RULELOOP DS    0H
          CR    10,14                   MESSAGE AT LEAST PREFIX LEN?
          BL    NEXTRULE                NO, SKIP RULE
          BCTR  14,0                    LENGTH - 1 FOR EX CLC
-         EX    14,CHKPFIX              COMPARE TEXT[0..] AGAINST PREFIX
+         EX    14,CHKPFIX              COMPARE EPXTEXT AGAINST PREFIX
          BNE   NEXTRULE
 *
 * RULE MATCHED - APPLY ACTION FLAGS
          TM    0(9),X'80'              SUPPRESS MESSAGE?
          BZ    CHKROUT
-         XC    128(2,6),128(6)         EXITPARM.ROUT = 0 (SUPPRESS)
+         XC    EPXROUT,EPXROUT         EPXROUT = 0 (SUPPRESS WTO)
          B     EXIT                    DO NOT ENQUEUE SUPPRESSED WTO
 CHKROUT  DS    0H
          TM    0(9),X'40'              OVERRIDE ROUTING/DESC CODES?
          BZ    ENQUEUE
-         MVC   128(2,6),2(9)           EXITPARM.ROUT = NEW ROUT
-         MVC   132(2,6),4(9)           EXITPARM.DESC = NEW DESC
+         MVC   EPXROUT,2(9)            SET NEW ROUTING CODES
+         MVC   EPXDESC,4(9)            SET NEW DESCRIPTOR CODES
          B     ENQUEUE
 *
-CHKPFIX  CLC   0(0,6),6(9)             EXECUTED PREFIX COMPARE
+CHKPFIX  CLC   EPXTEXT(0),6(9)         EXECUTED PREFIX COMPARE
 *
 NEXTRULE DS    0H
          LA    9,22(,9)                ADVANCE TO NEXT 22-BYTE RULE
@@ -95,51 +119,55 @@ ENQUEUE  DS    0H
          L     5,204(,2)               R5 -> CVTUSER (CVT+X'CC')
          LTR   5,5                     IS CSA QUEUE ALLOCATED?
          BZ    EXIT                    NO, STC NOT RUNNING
-         CLC   0(4,5),=CL4'WTOQ'       VERIFY EYECATCHER
+         USING WTOQHDR,5
+         CLC   WQHEYE,=CL4'WTOQ'       VERIFY EYECATCHER
          BNE   EXIT                    INVALID POINTER, ABORT
-         L     3,4(,5)                 R3 -> STC_ASCB
+         L     3,WQHASCB               R3 -> STC_ASCB
          LTR   3,3                     IS WTOMON ACTIVE?
          BZ    EXIT                    NO, SKIP ENQUEUE
 *
 * ATOMICALLY CLAIM NEXT RING BUFFER SLOT VIA COMPARE-AND-SWAP (CS)
 CLAIMLP  DS    0H
-         L     7,12(,5)                R7 = CURRENT WRITE_IDX
+         L     7,WQHWRIDX              R7 = CURRENT WRITE_IDX
          LA    8,1(,7)                 R8 = WRITE_IDX + 1
-         N     8,=F'63'                WRAP MODULO 64
-         C     8,16(,5)                WOULD OVERRUN READ_IDX?
+         N     8,=A(SLOTMASK)          WRAP MODULO NUMSLOTS
+         C     8,WQHRDIDX              WOULD OVERRUN READ_IDX?
          BE    RINGFULL                YES, INCREMENT DROPPED COUNT
-         CS    7,8,12(5)               ATOMICALLY UPDATE WRITE_IDX
+         CS    7,8,WQHWRIDX            ATOMICALLY UPDATE WRITE_IDX
          BNE   CLAIMLP                 CONTENTION, RETRY
 *
-* COMPUTE SLOT ADDRESS: CSA + 28 + (CLAIMED_IDX * 140)
-         LR    8,7                     R8 = CLAIMED WRITE_IDX (0..63)
-         MH    8,=H'140'               140 BYTES PER SLOT
-         LA    8,28(8,5)               R8 -> TARGET SLOT IN CSA
+* COMPUTE SLOT ADDRESS: WQHSLTA + (CLAIMED_IDX * SLOTSIZE)
+         LR    8,7                     R8 = CLAIMED WRITE_IDX
+         MH    8,=AL2(SLOTSIZE)        MULTIPLY BY SLOTSIZE
+         LA    8,WQHSLTA(8)            R8 -> TARGET SLOT IN CSA
+         USING WTOSLOT,8
 *
-* POPULATE 140-BYTE SLOT FROM 136-BYTE EXITPARM (R6)
-         MVC   4(2,8),128(6)           COPY EXITPARM.ROUT (+80)
-         MVC   6(2,8),132(6)           COPY EXITPARM.DESC (+84)
+* POPULATE SLOT FROM EXITPARM (R6)
+         MVC   WSLROUT,EPXROUT         COPY ROUTING CODES
+         MVC   WSLDESC,EPXDESC         COPY DESCRIPTOR CODES
          L     2,548                   PSAAOLD (ISSUER ASCB)
-         MVC   8(2,8),36(2)            SAVE ISSUER ASID (ASCB+X'24')
-         XC    10(2,8),10(8)           ZERO RESERVED HALFWORD
-         MVC   12(128,8),0(6)          COPY FULL 128B EXITPARM.TEXT
-         ST    10,0(,8)                STORE TRIMMED LEN IN SEQ LAST
+         MVC   WSLASID,36(2)           SAVE ISSUER ASID (ASCB+X'24')
+         XC    WSLRSV,WSLRSV           ZERO RESERVED HALFWORD
+         MVC   WSLTEXT,EPXTEXT         COPY FULL 128B EXITPARM.TEXT
+         ST    10,WSLSEQ               STORE TRIMMED LEN IN SEQ LAST
+         DROP  8
 *
 * WAKE UP STARTED TASK VIA REENTRANT CROSS-MEMORY POST (MF=E)
          LA    1,20(,13)               SCRATCH AREA IN CALLER SAVE AREA
          MVC   0(POSTLLEN,1),POSTL     COPY MF=L TEMPLATE TO DYNAMIC
-         LA    2,8(,5)                 CSA WORK ECB ADDRESS (CSA+8)
-         L     3,4(,5)                 STC ASCB ADDRESS
+         LA    2,WQHECB                CSA WORK ECB ADDRESS
+         L     3,WQHASCB               STC ASCB ADDRESS
          POST  (2),0,ASCB=(3),ERRET=POSTERR,MF=(E,(1))
          B     EXIT
 *
 RINGFULL DS    0H
-         L     7,20(,5)                CURRENT DROPPED COUNT
+         L     7,WQHDROP               CURRENT DROPPED COUNT
          LA    8,1(,7)
-         CS    7,8,20(5)               ATOMICALLY INCREMENT DROPPED
+         CS    7,8,WQHDROP             ATOMICALLY INCREMENT DROPPED
          BNE   RINGFULL
 *
 EXIT     DS    0H
+         DROP  5,6
          LM    14,12,12(13)            RESTORE CALLER REGISTERS
          BR    14                      RETURN TO IEAVVWTO
 *
