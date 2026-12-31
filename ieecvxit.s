@@ -4,7 +4,8 @@ IEECVXIT TITLE 'MVS 3.8J WTO USER EXIT - DSECT (IEECVXIT-V28)'
 * MODULE:  IEECVXIT (LPA WTO INSTALLATION EXIT FOR MVS 3.8J)        *
 *                                                                   *
 * USES WTOQHDR, WTOSLOT, AND EXITPARM DSECTS MAPPING THE EXACT      *
-* 28-BYTE HEADER / 8988-BYTE CSA LAYOUT FROM WTOQ-V5.H.             *
+* 28-BYTE HEADER / 8988-BYTE CSA LAYOUT FROM WTOQ.H.                *
+* SUPPORTS SUPPRESS (X'80'), REROUTE (X'40'), AND SVC 34 (X'20').   *
 *===================================================================*
 *
 * RING BUFFER GEOMETRY CONSTANTS
@@ -42,10 +43,34 @@ EPXRSV1  DS    H                       +82: RESERVED
 EPXDESC  DS    H                       +84: DESCRIPTOR CODES
 EPXRSV2  DS    H                       +86: RESERVED
 *
+RULEENT  DSECT
+RLACT    DS    X                       +00: ACTION FLAGS
+RLACTSP  EQU   X'80'                   SUPPRESS WTO MESSAGE
+RLACTRT  EQU   X'40'                   OVERRIDE ROUT/DESC CODES
+RLACTCM  EQU   X'20'                   ISSUE COMMAND VIA SVC 34
+RLACTEN  EQU   X'FF'                   END OF RULE TABLE MARKER
+RLPLEN   DS    AL1                     +01: PREFIX LENGTH (1..16)
+RLROUT   DS    H                       +02: NEW ROUTING CODES
+RLDESC   DS    H                       +04: NEW DESCRIPTOR CODES
+RLCMDOFF DS    H                       +06: BYTE OFFSET IN CMDTBL
+RLPREFIX DS    CL16                    +08: MESSAGE ID PREFIX
+RULESIZE EQU   *-RULEENT               RULE ENTRY SIZE (24 BYTES)
+*
+CMDENT   DSECT
+CMDLEN   DS    H                       +00: MGCR LENGTH (4 + TEXT)
+CMDFLG   DS    H                       +02: MGCR FLAGS (X'0000')
+CMDTEXT  DS    CL32                    +04: COMMAND TEXT
+CMDSIZE  EQU   *-CMDENT                COMMAND ENTRY SIZE (36 BYTES)
+*
 *-------------------------------------------------------------------*
 * EXECUTABLE CSECT                                                  *
 *-------------------------------------------------------------------*
 IEECVXIT CSECT
+         USING IEECVXIT,15
+         B     SETUP
+         DC    CL32'IEECVXIT-V30 &SYSDATE &SYSTIME'
+         DROP  15
+SETUP    DS    0H
          STM   14,12,12(13)            SAVE CALLER REGISTERS
          BALR  12,0                    ESTABLISH BASE REGISTER
          USING *,12
@@ -77,14 +102,15 @@ CHKZERO  DS    0H
 LENOK    DS    0H
 *
 *-------------------------------------------------------------------*
-* STEP 2: STATIC RULE TABLE (SUPPRESS OR ALTER ROUT / DESC CODES)   *
+* STEP 2: STATIC RULE TABLE (SUPPRESS, RE-ROUTE, OR SVC 34 CMD)     *
 *-------------------------------------------------------------------*
          LA    9,RULES                 R9 -> FIRST RULE ENTRY
+         USING RULEENT,9
 RULELOOP DS    0H
-         CLI   0(9),X'FF'              END OF RULE TABLE?
-         BE    ENQUEUE                 YES, NO RULE MATCHED
+         CLI   RLACT,RLACTEN           END OF RULE TABLE?
+         BE    ENDRULES                YES, NO RULE MATCHED
          SR    14,14
-         IC    14,1(,9)                R14 = PREFIX LENGTH
+         IC    14,RLPLEN               R14 = PREFIX LENGTH
          LTR   14,14                   VALID PREFIX LENGTH?
          BNP   NEXTRULE
          CR    10,14                   MESSAGE AT LEAST PREFIX LEN?
@@ -94,22 +120,29 @@ RULELOOP DS    0H
          BNE   NEXTRULE
 *
 * RULE MATCHED - APPLY ACTION FLAGS
-         TM    0(9),X'80'              SUPPRESS MESSAGE?
+         TM    RLACT,RLACTSP           SUPPRESS MESSAGE?
          BZ    CHKROUT
          XC    EPXROUT,EPXROUT         EPXROUT = 0 (SUPPRESS WTO)
          B     EXIT                    DO NOT ENQUEUE SUPPRESSED WTO
 CHKROUT  DS    0H
-         TM    0(9),X'40'              OVERRIDE ROUTING/DESC CODES?
-         BZ    ENQUEUE
-         MVC   EPXROUT,2(9)            SET NEW ROUTING CODES
-         MVC   EPXDESC,4(9)            SET NEW DESCRIPTOR CODES
-         B     ENQUEUE
+         TM    RLACT,RLACTRT           OVERRIDE ROUTING/DESC CODES?
+         BZ    CHKCMD
+         MVC   EPXROUT,RLROUT          SET NEW ROUTING CODES
+         MVC   EPXDESC,RLDESC          SET NEW DESCRIPTOR CODES
+CHKCMD   DS    0H
+         TM    RLACT,RLACTCM           ISSUE OPERATOR COMMAND (SVC 34)?
+         BZ    ENDRULES
+*         BAL   14,ISSUCMD              EXECUTE COMMAND VIA SVC 34
+         B     ENDRULES                ALSO FORWARD WTO TO WTOMON
 *
-CHKPFIX  CLC   EPXTEXT(0),6(9)         EXECUTED PREFIX COMPARE
+CHKPFIX  CLC   EPXTEXT(0),RLPREFIX     EXECUTED PREFIX COMPARE
 *
 NEXTRULE DS    0H
-         LA    9,22(,9)                ADVANCE TO NEXT 22-BYTE RULE
+         LA    9,RULESIZE(,9)          ADVANCE TO NEXT 24-BYTE RULE
          B     RULELOOP
+         DROP  9
+*
+ENDRULES B     ENQUEUE
 *
 *-------------------------------------------------------------------*
 * STEP 3: ENQUEUE SURVIVING WTO INTO CSA RING BUFFER (CVTUSER)      *
@@ -175,19 +208,31 @@ POSTERR  DS    0H
          BR    14                      RETURN TO MVS POST SUPERVISOR
 *
 *-------------------------------------------------------------------*
-* STATIC CONSTANTS AND RULE TABLE                                   *
+* STATIC CONSTANTS, COMMAND TEMPLATES, AND RULE TABLE               *
 *-------------------------------------------------------------------*
 POSTL    POST  0,ASCB=0,ERRET=POSTERR,MF=L
 POSTLLEN EQU   *-POSTL
 *
-* RULE FORMAT (22 BYTES EACH):
-*   +00 (1B): ACTION (X'80'=SUPPRESS, X'40'=RE-ROUTE)
-*   +01 (1B): PREFIX LENGTH (1..16)
-*   +02 (2B): NEW ROUTING CODES
-*   +04 (2B): NEW DESCRIPTOR CODES
-*   +06 (16B): MESSAGE ID PREFIX
+* MGCR COMMAND TEMPLATES (MAPPED BY CMDENT DSECT, 36 BYTES EACH):
+*   CMDLEN (2B): TOTAL MGCR LENGTH (4 + COMMAND TEXT LENGTH)
+*   CMDFLG (2B): MGCR FLAGS (X'0000')
+*   CMDTEXT(32B): COMMAND TEXT (PADDED WITH BLANKS)
+CMDTBL   DS    0F
+CMDTSO   EQU   *-CMDTBL
+         DC    AL2(4+5),XL2'0000',CL32'S TSO'
+*
+* RULE TABLE (MAPPED BY RULEENT DSECT, 24 BYTES EACH):
+*   RLACT   (1B): ACTION FLAGS (RLACTSP / RLACTRT / RLACTCM)
+*   RLPLEN  (1B): PREFIX LENGTH (1..16)
+*   RLROUT  (2B): NEW ROUTING CODES
+*   RLDESC  (2B): NEW DESCRIPTOR CODES
+*   RLCMDOFF(2B): BYTE OFFSET INTO CMDTBL (E.G. CMDTSO)
+*   RLPREFIX(16B): MESSAGE ID PREFIX
 RULES    DS    0F
-         DC    X'80',AL1(7),XL2'0000',XL2'0000',CL16'IEF236I'
-         DC    X'FF'                   END OF TABLE MARKER
+*         DC    AL1(RLACTSP),AL1(7),XL2'0000',XL2'0000',AL2(0)
+*         DC    CL16'IEF236I'
+*         DC    AL1(RLACTCM),AL1(7),XL2'0000',XL2'0000',AL2(CMDTSO)
+*         DC    CL16'IST020I'
+         DC    AL1(RLACTEN)            END OF TABLE MARKER
          LTORG
          END   IEECVXIT
