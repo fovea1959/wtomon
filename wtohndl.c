@@ -92,10 +92,17 @@ int handle_wto(const struct wto_slot *msg, unsigned short my_asid) {
         return 0;
     }
 
+    if (msg->seq >= 7 && strncmp(msg->text, "IEE111I", 7) == 0) {
+        snprintf(reply, sizeof(reply) - 1, "got IEE111I flags=%08X", msg->flags);
+        WTOQMSG(reply);
+        return 0;
+    }
+
     if (msg->seq >= 7 && strncmp(msg->text, "IEE136I", 7) == 0) {
         WTOQMSG("WTOMON11I D T response");
         return 0;
     }
+
     return 0;
 }
 
