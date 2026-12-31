@@ -5,7 +5,6 @@
 #define WTOQ_SLOTS        64
 #define WTOQ_TEXT_MAX     128
 #define WTOQ_MAX_CMD      128
-#define WAIT_TIMEOUT_CS   500   /* 5 seconds (500 centiseconds) */
 
 /* Return codes from WTOQWAIT() */
 #define WTOQ_WAIT_WORK    1
