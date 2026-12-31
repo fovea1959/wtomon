@@ -206,7 +206,37 @@ EXIT     DS    0H
 *
 POSTERR  DS    0H
          BR    14                      RETURN TO MVS POST SUPERVISOR
+         EJECT
+CMDWKLEN EQU   40                      DYNAMIC WORK AREA FOR SVC 34
+*-------------------------------------------------------------------*
+* SUBROUTINE: ISSUCMD - ISSUE MGCR (SVC 34) REENTRANTLY             *
+* INPUT:  R9  -> MATCHED 24-BYTE RULE ENTRY (RLCMDOFF = CMD OFFSET) *
+*         R14 =  RETURN ADDRESS                                     *
+*-------------------------------------------------------------------*
+ISSUCMD  DS    0H
+         USING RULEENT,9
+         ST    14,16(,13)              SAVE RETURN ADDR IN R15 SLOT
+         LH    3,RLCMDOFF              R3 = BYTE OFFSET IN CMDTBL
+         LA    3,CMDTBL(3)             R3 -> 36-BYTE MGCR TEMPLATE
+         DROP  9
+         USING CMDENT,3
 *
+         GETMAIN RC,LV=CMDWKLEN        ALLOCATE REENTRANT WORK AREA
+         LTR   15,15                   GETMAIN SUCCEEDED?
+         BNZ   CMDRET                  NO, SKIP COMMAND SAFELY
+         LR    2,1                     R2 -> DYNAMIC MGCR BUFFER
+         MVC   0(CMDSIZE,2),CMDENT     COPY LEN+FLAGS+TEXT TO BUFFER
+         DROP  3
+*
+         SR    0,0                     R0 = 0 (CONSOLE ID / UCMID=0)
+         LR    1,2                     R1 -> MGCR PARAMETER LIST
+         SVC   34                      ISSUE OPERATOR COMMAND (MGCR)
+*
+         FREEMAIN RC,LV=CMDWKLEN,A=(2) FREE DYNAMIC MGCR BUFFER
+CMDRET   DS    0H
+         L     14,16(,13)              RESTORE RETURN ADDRESS
+         BR    14
+         EJECT
 *-------------------------------------------------------------------*
 * STATIC CONSTANTS, COMMAND TEMPLATES, AND RULE TABLE               *
 *-------------------------------------------------------------------*
